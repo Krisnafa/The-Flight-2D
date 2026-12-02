@@ -37,6 +37,216 @@
   }
 
   // =========================================================================
+  // WEATHER SYSTEM (REAL WEATHER CYCLE, CERAH & HUJAN)
+  // =========================================================================
+  const WEATHER_PRESETS = {
+    cerah: {
+      id: "cerah",
+      label: "CERAH",
+      shortLabel: "CERAH",
+      desc: "Langit Cerah & Jarak Pandang Penuh",
+      overcast: 0.0,
+      darkness: 0.0,
+      rainCount: 0,
+      rainSpeed: 0,
+      rainLength: 0,
+      rainAlpha: 0,
+      windAngle: 0,
+      windStrength: 0.15,
+      turbulence: 0.0,
+      mistAlpha: 0.0,
+      wetRunway: false
+    },
+    hujan: {
+      id: "hujan",
+      label: "HUJAN",
+      shortLabel: "HUJAN",
+      desc: "Hujan Sedang • Awan Mendung Berlapis",
+      overcast: 0.62,
+      darkness: 0.24,
+      rainCount: 280,
+      rainSpeed: 640,
+      rainLength: 18,
+      rainAlpha: 0.46,
+      windAngle: 0.14,
+      windStrength: 0.36,
+      turbulence: 0.10,
+      mistAlpha: 0.14,
+      wetRunway: true
+    }
+  };
+
+  const WEATHER_MODES = [
+    {
+      id: "auto",
+      label: "REAL WEATHER",
+      shortLabel: "REAL WX",
+      desc: "Siklus Otomatis: Cerah 90d & Hujan 30d / 2 Menit"
+    },
+    WEATHER_PRESETS.cerah,
+    WEATHER_PRESETS.hujan
+  ];
+
+  let weatherIndex = 0; // Default: REAL WEATHER (Siklus Otomatis Cerah <-> Hujan)
+  let realWeatherTimer = 0; // 0..120s cycle (0..90s Cerah, 90..120s Hujan -> hujan setiap 2 menit sekali selama 30 detik)
+  let realWeatherWasRaining = false;
+  let weatherBlend = 0.0; // 0.0 = Cerah penuh, 1.0 = Hujan penuh (transisi halus)
+
+  function getRealWeatherTargetState() {
+    const cyclePos = realWeatherTimer % 120; // Total siklus 120 detik (2 menit)
+    const isRaining = cyclePos >= 90; // 90 detik cerah, 30 detik hujan (detik ke-90 s/d ke-120)
+    const remainingSec = isRaining ? Math.ceil(120 - cyclePos) : Math.ceil(90 - cyclePos);
+    return { isRaining, remainingSec };
+  }
+
+  function getActiveWeather() {
+    const mode = WEATHER_MODES[weatherIndex];
+    const c = WEATHER_PRESETS.cerah;
+    const h = WEATHER_PRESETS.hujan;
+    const b = Math.max(0, Math.min(1, weatherBlend));
+
+    const effectiveRaining = mode.id === "auto" ? getRealWeatherTargetState().isRaining : mode.id === "hujan";
+
+    if (mode.id === "auto") {
+      const rw = getRealWeatherTargetState();
+      return {
+        id: effectiveRaining ? "hujan" : "cerah",
+        modeId: "auto",
+        isAuto: true,
+        isRaining: rw.isRaining,
+        remainingSec: rw.remainingSec,
+        label: rw.isRaining ? `REAL • HUJAN (${rw.remainingSec}s)` : `REAL • CERAH (${rw.remainingSec}s)`,
+        shortLabel: rw.isRaining ? `HUJAN ${rw.remainingSec}s` : `CERAH ${rw.remainingSec}s`,
+        desc: rw.isRaining
+          ? `Siklus Hujan Aktif • Berakhir dalam ${rw.remainingSec}d`
+          : `Siklus Cerah • Hujan berikutnya dalam ${rw.remainingSec}d`,
+        overcast: lerp(c.overcast, h.overcast, b),
+        darkness: lerp(c.darkness, h.darkness, b),
+        rainCount: Math.round(lerp(c.rainCount, h.rainCount, b)),
+        rainSpeed: lerp(420, h.rainSpeed, b),
+        rainLength: lerp(c.rainLength, h.rainLength, b),
+        rainAlpha: lerp(c.rainAlpha, h.rainAlpha, b),
+        windAngle: lerp(c.windAngle, h.windAngle, b),
+        windStrength: lerp(c.windStrength, h.windStrength, b),
+        turbulence: lerp(c.turbulence, h.turbulence, b),
+        mistAlpha: lerp(c.mistAlpha, h.mistAlpha, b),
+        wetRunway: b >= 0.45
+      };
+    }
+
+    return {
+      ...mode,
+      modeId: mode.id,
+      isAuto: false,
+      isRaining: mode.id === "hujan",
+      remainingSec: 0,
+      overcast: lerp(c.overcast, h.overcast, b),
+      darkness: lerp(c.darkness, h.darkness, b),
+      rainCount: Math.round(lerp(c.rainCount, h.rainCount, b)),
+      rainSpeed: lerp(420, h.rainSpeed, b),
+      rainLength: lerp(c.rainLength, h.rainLength, b),
+      rainAlpha: lerp(c.rainAlpha, h.rainAlpha, b),
+      windAngle: lerp(c.windAngle, h.windAngle, b),
+      windStrength: lerp(c.windStrength, h.windStrength, b),
+      turbulence: lerp(c.turbulence, h.turbulence, b),
+      mistAlpha: lerp(c.mistAlpha, h.mistAlpha, b),
+      wetRunway: b >= 0.45
+    };
+  }
+
+  // Rain particles with depth parallax & aircraft-relative velocity vectors
+  const MAX_RAIN_DROPS = 320;
+  const rainDrops = [];
+  for (let i = 0; i < MAX_RAIN_DROPS; i++) {
+    const depth = 0.65 + (i % 5) * 0.13; // 0.65 (far) to 1.17 (near)
+    rainDrops.push({
+      nx: ((i * 61.803) % 100) / 100,
+      ny: ((i * 38.197) % 100) / 100,
+      depth,
+      relVx: 0,
+      relVy: 640 * depth
+    });
+  }
+
+  function updateWeatherEffects(dt) {
+    const mode = WEATHER_MODES[weatherIndex];
+    let targetBlend = 0.0;
+
+    if (mode.id === "auto") {
+      realWeatherTimer = (realWeatherTimer + dt) % 120;
+      const rw = getRealWeatherTargetState();
+      targetBlend = rw.isRaining ? 1.0 : 0.0;
+
+      if (rw.isRaining !== realWeatherWasRaining) {
+        realWeatherWasRaining = rw.isRaining;
+        if (scene === "timeflight" || scene === "freeflight") {
+          showStatus(
+            rw.isRaining
+              ? "REAL WEATHER: HUJAN TURUN SELAMA 30 DETIK — WASPADA LANDASAN BASAH!"
+              : "REAL WEATHER: HUJAN REDA — LANGIT KEMBALI CERAH",
+            3.2
+          );
+        }
+      }
+    } else {
+      targetBlend = mode.id === "hujan" ? 1.0 : 0.0;
+      realWeatherWasRaining = mode.id === "hujan";
+    }
+
+    // Smooth atmospheric transition (~2.2 seconds) between Cerah & Hujan
+    const blendStep = dt / 2.2;
+    if (weatherBlend < targetBlend) {
+      weatherBlend = Math.min(targetBlend, weatherBlend + blendStep);
+    } else if (weatherBlend > targetBlend) {
+      weatherBlend = Math.max(targetBlend, weatherBlend - blendStep);
+    }
+
+    const w = getActiveWeather();
+    if (w.rainCount <= 0) return;
+
+    // Aircraft apparent velocity in screen-logical coordinates
+    const activeFlight = (scene === "timeflight" || scene === "freeflight") && !state.crashed;
+    const airVx = activeFlight ? state.vx * state.camZoom : 0;
+    const airVy = activeFlight ? state.vy * state.camZoom : 0;
+
+    const baseFallY = w.rainSpeed;
+    const baseWindX = -Math.tan(w.windAngle) * w.rainSpeed;
+    const safeW = Math.max(400, W);
+    const safeH = Math.max(400, H);
+
+    for (let i = 0; i < w.rainCount; i++) {
+      const d = rainDrops[i];
+      // Parallax factor makes closer drops rush past faster than distant drops
+      const parallax = 0.45 + 0.55 * d.depth;
+      const relVx = baseWindX * d.depth - airVx * parallax;
+      const relVy = baseFallY * d.depth - airVy * parallax;
+
+      d.relVx = relVx;
+      d.relVy = relVy;
+
+      d.nx += (relVx * dt) / safeW;
+      d.ny += (relVy * dt) / safeH;
+
+      // Wrap seamlessly across all 4 edges so high-speed flight never leaves empty gaps
+      if (d.ny > 1.05) {
+        d.ny -= 1.1;
+        d.nx = Math.random();
+      } else if (d.ny < -0.05) {
+        d.ny += 1.1;
+        d.nx = Math.random();
+      }
+
+      if (d.nx < -0.05) {
+        d.nx += 1.1;
+        d.ny = Math.random();
+      } else if (d.nx > 1.05) {
+        d.nx -= 1.1;
+        d.ny = Math.random();
+      }
+    }
+  }
+
+  // =========================================================================
   // REAL-TIME DAY / NIGHT CYCLE SYSTEM (Synced to Local Device Clock)
   // =========================================================================
   const TIME_MODES = ["auto", "morning", "day", "sunset", "night"];
@@ -44,20 +254,21 @@
 
   const SKY_KEYFRAMES = [
     { h: 0.0,  top: [4, 10, 26],   mid: [9, 21, 52],    hor: [18, 38, 82],    night: 1.0,  sunset: 0.0  },
-    { h: 4.5,  top: [6, 14, 36],   mid: [18, 30, 68],   hor: [48, 45, 92],    night: 0.92, sunset: 0.2  },
-    { h: 5.5,  top: [26, 42, 96],  mid: [138, 72, 114], hor: [251, 146, 60],  night: 0.45, sunset: 0.85 },
-    { h: 6.5,  top: [24, 112, 208],mid: [115, 178, 232],hor: [253, 224, 152], night: 0.05, sunset: 0.35 },
+    { h: 4.5,  top: [8, 16, 44],   mid: [26, 36, 82],   hor: [74, 56, 108],   night: 0.88, sunset: 0.25 },
+    { h: 5.5,  top: [28, 48, 108], mid: [156, 84, 122], hor: [253, 164, 84],  night: 0.38, sunset: 0.90 },
+    { h: 6.5,  top: [24, 112, 208],mid: [115, 178, 232],hor: [253, 224, 152], night: 0.04, sunset: 0.38 },
     { h: 8.5,  top: [18, 128, 224],mid: [105, 181, 239],hor: [192, 234, 254], night: 0.0,  sunset: 0.0  },
     { h: 15.5, top: [18, 128, 224],mid: [105, 181, 239],hor: [192, 234, 254], night: 0.0,  sunset: 0.0  },
-    { h: 16.75,top: [28, 104, 196],mid: [168, 156, 176],hor: [253, 186, 116], night: 0.05, sunset: 0.45 },
-    { h: 17.75,top: [30, 44, 114], mid: [186, 74, 58],  hor: [251, 146, 36],  night: 0.35, sunset: 1.0  },
-    { h: 18.5, top: [14, 22, 64],  mid: [76, 36, 88],   hor: [194, 65, 34],   night: 0.78, sunset: 0.65 },
+    { h: 16.75,top: [28, 104, 196],mid: [176, 152, 172],hor: [253, 186, 116], night: 0.06, sunset: 0.52 },
+    { h: 17.75,top: [30, 44, 114], mid: [194, 76, 56],  hor: [251, 146, 36],  night: 0.36, sunset: 1.0  },
+    { h: 18.5, top: [14, 22, 64],  mid: [84, 38, 92],   hor: [204, 72, 36],   night: 0.78, sunset: 0.68 },
     { h: 19.3, top: [4, 10, 26],   mid: [9, 21, 52],    hor: [18, 38, 82],    night: 1.0,  sunset: 0.0  },
     { h: 24.0, top: [4, 10, 26],   mid: [9, 21, 52],    hor: [18, 38, 82],    night: 1.0,  sunset: 0.0  }
   ];
 
   function getEnvironmentLighting() {
     const mode = TIME_MODES[timeModeIndex];
+    const weather = getActiveWeather();
     const now = new Date();
     let hour;
     let timeText;
@@ -101,20 +312,54 @@
     const span = Math.max(0.0001, k1.h - k0.h);
     const t = Math.max(0, Math.min(1, (hour - k0.h) / span));
 
+    const baseNight = lerp(k0.night, k1.night, t);
+    const baseSunset = lerp(k0.sunset, k1.sunset, t);
+    const dawn = (hour >= 4.5 && hour <= 7.0 ? Math.sin(((hour - 4.5) / 2.5) * Math.PI) : 0) * (1 - weather.overcast * 0.75);
+    const dusk = (hour >= 16.5 && hour <= 19.0 ? Math.sin(((hour - 16.5) / 2.5) * Math.PI) : 0) * (1 - weather.overcast * 0.75);
+
+    // Realistic Overcast Sky Palette Blending based on Weather
+    let topCol = lerpRgb(k0.top, k1.top, t);
+    let midCol = lerpRgb(k0.mid, k1.mid, t);
+    let horCol = lerpRgb(k0.hor, k1.hor, t);
+
+    if (weather.overcast > 0) {
+      const overcastTop = lerpRgb([72, 86, 106], [10, 16, 28], baseNight);
+      const overcastMid = lerpRgb([112, 128, 148], [18, 28, 44], baseNight);
+      const overcastHor = lerpRgb([152, 168, 186], [26, 38, 56], baseNight);
+
+      topCol = lerpRgb(topCol, overcastTop, weather.overcast);
+      midCol = lerpRgb(midCol, overcastMid, weather.overcast);
+      horCol = lerpRgb(horCol, overcastHor, weather.overcast);
+
+      const rainDark = [12, 18, 30];
+      const darkFactor = weather.darkness * (1 - baseNight * 0.55);
+      topCol = lerpRgb(topCol, rainDark, darkFactor * 0.85);
+      midCol = lerpRgb(midCol, rainDark, darkFactor * 0.75);
+      horCol = lerpRgb(horCol, [24, 34, 50], darkFactor * 0.65);
+    }
+
+    // Effective low-light factor (turns on runway lights, tower beacons, city windows, aircraft spotlight during rain)
+    const effectiveLowLight = Math.min(1, Math.max(baseNight, weather.overcast * 0.68));
+
     return {
       mode,
+      weather,
       hour,
       timeText,
       phaseLabel,
-      top: lerpRgb(k0.top, k1.top, t),
-      mid: lerpRgb(k0.mid, k1.mid, t),
-      hor: lerpRgb(k0.hor, k1.hor, t),
-      night: lerp(k0.night, k1.night, t),
-      sunset: lerp(k0.sunset, k1.sunset, t)
+      top: topCol,
+      mid: midCol,
+      hor: horCol,
+      night: baseNight,
+      lowLight: effectiveLowLight,
+      sunset: baseSunset * (1 - weather.overcast * 0.8),
+      dawn,
+      dusk,
+      overcast: weather.overcast
     };
   }
 
-  // Twinkling Starfield for Night & Dusk
+  // Twinkling Starfield for Clear Night, Dusk & Pre-Dawn
   const stars = [];
   for (let i = 0; i < 120; i++) {
     stars.push({
@@ -177,16 +422,93 @@
     }
   }
 
-  // Synthesized Propeller Engine Audio (Web Audio API)
+  // =========================================================================
+  // SYNTHESIZED JET ENGINE + RAIN AMBIENCE + PROCEDURAL AVIATION BGM (Web Audio)
+  // =========================================================================
+  const BGM_VOL_KEY = "theflight2d_aero_bgm_vol";
+  let savedBgmVol = Number(localStorage.getItem(BGM_VOL_KEY));
+  if (!Number.isFinite(savedBgmVol) || savedBgmVol < 0 || savedBgmVol > 1) {
+    savedBgmVol = 0.6; // Default 60% BGM volume
+  }
+
   const audio = {
     ctx: null,
     osc1: null,
     osc2: null,
     gain: null,
     filter: null,
+    rainGain: null,
+    rainFilter: null,
+    bgmBus: null,
+    bgmMasterGain: null,
+    bgmVolume: savedBgmVol,
+    bgmNextNoteTime: 0,
+    bgmStep: 0,
+    bgmPulse: 0,
     muted: false,
     initialized: false
   };
+
+  // Uplifting Sky-Flight BGM Score (Dmaj9 -> Bm9 -> Gmaj9 -> A13sus4/A7 @ 102 BPM)
+  const BGM_CHORDS = [
+    {
+      bass: 73.42, // D2
+      pad: [146.83, 185.0, 220.0, 277.18, 329.63], // D3 F#3 A3 C#4 E4
+      arp: [293.66, 369.99, 440.0, 659.25, 587.33, 440.0, 369.99, 329.63]
+    },
+    {
+      bass: 61.74, // B1
+      pad: [123.47, 146.83, 185.0, 220.0, 277.18], // B2 D3 F#3 A3 C#4
+      arp: [246.94, 293.66, 369.99, 554.37, 493.88, 369.99, 293.66, 277.18]
+    },
+    {
+      bass: 98.0, // G2
+      pad: [146.83, 185.0, 220.0, 246.94, 329.63], // D3 F#3 A3 B3 E4
+      arp: [196.0, 246.94, 293.66, 440.0, 369.99, 293.66, 246.94, 220.0]
+    },
+    {
+      bass: 55.0, // A1
+      pad: [138.59, 164.81, 196.0, 246.94, 293.66], // C#3 E3 G3 B3 D4
+      arp: [220.0, 293.66, 329.63, 493.88, 440.0, 329.63, 277.18, 246.94]
+    }
+  ];
+
+  // Expressive Sky-Flight Lead Melody (64 eighth-note steps = 8 bars)
+  const BGM_LEAD = {
+    0:  { freq: 659.25, dur: 0.85 }, // E5
+    3:  { freq: 587.33, dur: 0.45 }, // D5
+    5:  { freq: 554.37, dur: 0.55 }, // C#5
+    8:  { freq: 440.00, dur: 1.10 }, // A4
+    16: { freq: 587.33, dur: 0.85 }, // D5
+    19: { freq: 554.37, dur: 0.45 }, // C#5
+    21: { freq: 493.88, dur: 0.55 }, // B4
+    24: { freq: 369.99, dur: 1.15 }, // F#4
+    32: { freq: 493.88, dur: 0.80 }, // B4
+    35: { freq: 554.37, dur: 0.45 }, // C#5
+    37: { freq: 587.33, dur: 0.55 }, // D5
+    40: { freq: 659.25, dur: 0.90 }, // E5
+    44: { freq: 739.99, dur: 0.85 }, // F#5
+    48: { freq: 659.25, dur: 1.00 }, // E5
+    52: { freq: 554.37, dur: 0.55 }, // C#5
+    54: { freq: 587.33, dur: 0.55 }, // D5
+    56: { freq: 659.25, dur: 1.35 }  // E5
+  };
+
+  function setBgmVolume(vol) {
+    const clamped = Math.max(0, Math.min(1, Number(vol) || 0));
+    audio.bgmVolume = Math.round(clamped * 100) / 100;
+    try {
+      localStorage.setItem(BGM_VOL_KEY, String(audio.bgmVolume));
+    } catch (_) {
+      // Ignore storage errors
+    }
+
+    if (audio.initialized && audio.ctx && audio.bgmMasterGain) {
+      const now = audio.ctx.currentTime;
+      const targetGain = audio.bgmVolume <= 0.005 ? 0.0001 : audio.bgmVolume * 0.90;
+      audio.bgmMasterGain.gain.setTargetAtTime(targetGain, now, 0.035);
+    }
+  }
 
   function initAudio() {
     if (audio.initialized) {
@@ -206,12 +528,12 @@
 
       osc1.type = "sawtooth";
       osc2.type = "triangle";
-      osc1.frequency.value = 38;
-      osc2.frequency.value = 76;
+      osc1.frequency.value = 48;
+      osc2.frequency.value = 110;
 
       filter.type = "lowpass";
-      filter.frequency.value = 180;
-      filter.Q.value = 2.2;
+      filter.frequency.value = 220;
+      filter.Q.value = 2.4;
 
       gain.gain.value = 0.0001;
 
@@ -223,29 +545,211 @@
       osc1.start();
       osc2.start();
 
+      // Continuous Rain Ambience Noise Loop
+      const bufSize = actx.sampleRate * 2;
+      const noiseBuf = actx.createBuffer(1, bufSize, actx.sampleRate);
+      const data = noiseBuf.getChannelData(0);
+      for (let i = 0; i < bufSize; i++) {
+        data[i] = Math.random() * 2 - 1;
+      }
+
+      const noiseSrc = actx.createBufferSource();
+      noiseSrc.buffer = noiseBuf;
+      noiseSrc.loop = true;
+
+      const rainFilter = actx.createBiquadFilter();
+      rainFilter.type = "bandpass";
+      rainFilter.frequency.value = 950;
+      rainFilter.Q.value = 0.65;
+
+      const rainGain = actx.createGain();
+      rainGain.gain.value = 0.0001;
+
+      noiseSrc.connect(rainFilter);
+      rainFilter.connect(rainGain);
+      rainGain.connect(actx.destination);
+      noiseSrc.start();
+
+      // BGM Master Bus + Warm Lowpass + Atmospheric Echo Delay
+      const bgmBus = actx.createGain();
+      bgmBus.gain.value = 1.0;
+
+      const bgmWarmFilter = actx.createBiquadFilter();
+      bgmWarmFilter.type = "lowpass";
+      bgmWarmFilter.frequency.value = 3400;
+      bgmWarmFilter.Q.value = 0.5;
+
+      const bgmMasterGain = actx.createGain();
+      bgmMasterGain.gain.value = audio.bgmVolume <= 0.005 ? 0.0001 : audio.bgmVolume * 0.90;
+
+      // Subtle Echo Delay Send for Lush Sky Space
+      const delayNode = actx.createDelay(1.0);
+      delayNode.delayTime.value = 0.44;
+      const delayFilter = actx.createBiquadFilter();
+      delayFilter.type = "lowpass";
+      delayFilter.frequency.value = 1450;
+      const delayFeedback = actx.createGain();
+      delayFeedback.gain.value = 0.32;
+      const delayWet = actx.createGain();
+      delayWet.gain.value = 0.24;
+
+      bgmBus.connect(bgmWarmFilter);
+      bgmBus.connect(delayNode);
+      delayNode.connect(delayFilter);
+      delayFilter.connect(delayFeedback);
+      delayFeedback.connect(delayNode);
+      delayFilter.connect(delayWet);
+      delayWet.connect(bgmWarmFilter);
+
+      bgmWarmFilter.connect(bgmMasterGain);
+      bgmMasterGain.connect(actx.destination);
+
       audio.ctx = actx;
       audio.osc1 = osc1;
       audio.osc2 = osc2;
       audio.filter = filter;
       audio.gain = gain;
+      audio.rainGain = rainGain;
+      audio.rainFilter = rainFilter;
+      audio.bgmBus = bgmBus;
+      audio.bgmMasterGain = bgmMasterGain;
+      audio.bgmNextNoteTime = actx.currentTime + 0.06;
+      audio.bgmStep = 0;
       audio.initialized = true;
     } catch (_) {
       // Ignore if audio blocked
     }
   }
 
+  function playBgmTone(freq, startTime, duration, type, peakGain, slideTo = null) {
+    if (!audio.ctx || !audio.bgmBus) return;
+    const actx = audio.ctx;
+    const osc = actx.createOscillator();
+    const envGain = actx.createGain();
+
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, startTime);
+    if (slideTo) {
+      osc.frequency.exponentialRampToValueAtTime(slideTo, startTime + duration);
+    }
+
+    const attack = Math.min(0.04, duration * 0.2);
+    const release = Math.max(0.06, duration * 0.65);
+
+    envGain.gain.setValueAtTime(0.0001, startTime);
+    envGain.gain.linearRampToValueAtTime(peakGain, startTime + attack);
+    envGain.gain.exponentialRampToValueAtTime(0.0001, startTime + duration + release);
+
+    osc.connect(envGain);
+    envGain.connect(audio.bgmBus);
+
+    osc.start(startTime);
+    osc.stop(startTime + duration + release + 0.03);
+    osc.onended = () => {
+      try {
+        osc.disconnect();
+        envGain.disconnect();
+      } catch (_) {}
+    };
+  }
+
+  function updateBgmScheduler(dt) {
+    if (audio.bgmPulse > 0) {
+      audio.bgmPulse = Math.max(0, audio.bgmPulse - dt * 3.5);
+    }
+
+    if (!audio.initialized || !audio.ctx || !audio.bgmBus) return;
+    if (audio.ctx.state !== "running") return;
+
+    const actx = audio.ctx;
+    const stepDur = 60 / 102 / 2; // 102 BPM eighth-note step (~0.294s)
+
+    // Prevent catch-up burst if browser tab was backgrounded
+    if (audio.bgmNextNoteTime < actx.currentTime - 0.25) {
+      audio.bgmNextNoteTime = actx.currentTime + 0.04;
+    }
+
+    while (audio.bgmNextNoteTime < actx.currentTime + 0.16) {
+      const t = audio.bgmNextNoteTime;
+      const step = audio.bgmStep % 64;
+      const chordIdx = Math.floor(step / 16) % BGM_CHORDS.length;
+      const stepInChord = step % 16;
+      const chord = BGM_CHORDS[chordIdx];
+
+      if (audio.bgmVolume > 0.005) {
+        // 1. Warm Chord Pad at start of each 2-bar chord
+        if (stepInChord === 0) {
+          audio.bgmPulse = 1.0;
+          const padDur = stepDur * 14.5;
+          for (let i = 0; i < chord.pad.length; i++) {
+            playBgmTone(chord.pad[i], t, padDur, "triangle", 0.045);
+          }
+        }
+
+        // 2. Smooth Sub-Bass Pulse (beats 1, 2.5, 3, 4.5)
+        if (stepInChord === 0 || stepInChord === 3 || stepInChord === 8 || stepInChord === 11) {
+          if (stepInChord === 8) audio.bgmPulse = Math.max(audio.bgmPulse, 0.72);
+          const bassDur = stepInChord === 0 || stepInChord === 8 ? stepDur * 2.4 : stepDur * 1.6;
+          playBgmTone(chord.bass, t, bassDur, "sine", 0.16);
+        }
+
+        // 3. Sky Arpeggio Pluck (gentle eighth-note shimmer)
+        const arpFreq = chord.arp[step % chord.arp.length];
+        const arpAccent = step % 2 === 0 ? 0.068 : 0.044;
+        playBgmTone(arpFreq, t, stepDur * 0.85, "sine", arpAccent);
+
+        // 4. Expressive Lead Melody
+        const leadNote = BGM_LEAD[step];
+        if (leadNote) {
+          audio.bgmPulse = Math.max(audio.bgmPulse, 0.85);
+          playBgmTone(leadNote.freq, t, leadNote.dur, "triangle", 0.072);
+          playBgmTone(leadNote.freq * 2, t, leadNote.dur * 0.7, "sine", 0.018);
+        }
+      }
+
+      audio.bgmNextNoteTime += stepDur;
+      audio.bgmStep = (audio.bgmStep + 1) % 64;
+    }
+  }
+
   function updateAudio(engineOn, rpmRatio) {
     if (!audio.initialized || !audio.ctx) return;
     const now = audio.ctx.currentTime;
-    if (audio.muted || !engineOn) {
+    const w = getActiveWeather();
+
+    if (audio.muted) {
+      audio.gain.gain.setTargetAtTime(0.0001, now, 0.08);
+      if (audio.rainGain) audio.rainGain.gain.setTargetAtTime(0.0001, now, 0.08);
+      if (audio.bgmMasterGain) audio.bgmMasterGain.gain.setTargetAtTime(0.0001, now, 0.08);
+      return;
+    } else if (audio.bgmMasterGain) {
+      const targetBgm = audio.bgmVolume <= 0.005 ? 0.0001 : audio.bgmVolume * 0.90;
+      audio.bgmMasterGain.gain.setTargetAtTime(targetBgm, now, 0.08);
+    }
+
+    // Rain ambience scales subtly with aircraft airspeed & weather transition (3x volume boost)
+    if (audio.rainGain && audio.rainFilter) {
+      if (w.rainCount > 0) {
+        const speedBoost = Math.min(1, state.airspeedKts / 200);
+        const intensity = Math.max(0.15, Math.min(1, weatherBlend));
+        const targetRainVol = (0.072 + speedBoost * 0.054) * intensity;
+        const targetFreq = 860 + speedBoost * 420;
+        audio.rainFilter.frequency.setTargetAtTime(targetFreq, now, 0.12);
+        audio.rainGain.gain.setTargetAtTime(targetRainVol, now, 0.12);
+      } else {
+        audio.rainGain.gain.setTargetAtTime(0.0001, now, 0.12);
+      }
+    }
+
+    if (!engineOn) {
       audio.gain.gain.setTargetAtTime(0.0001, now, 0.08);
       return;
     }
-    const baseFreq = 34 + rpmRatio * 52;
+    const baseFreq = 44 + rpmRatio * 74;
     audio.osc1.frequency.setTargetAtTime(baseFreq, now, 0.06);
-    audio.osc2.frequency.setTargetAtTime(baseFreq * 2.02, now, 0.06);
-    audio.filter.frequency.setTargetAtTime(140 + rpmRatio * 340, now, 0.08);
-    audio.gain.gain.setTargetAtTime(0.03 + rpmRatio * 0.06, now, 0.08);
+    audio.osc2.frequency.setTargetAtTime(baseFreq * 2.25, now, 0.06);
+    audio.filter.frequency.setTargetAtTime(190 + rpmRatio * 460, now, 0.08);
+    audio.gain.gain.setTargetAtTime(0.084 + rpmRatio * 0.174, now, 0.08);
   }
 
   // Persistence for Time Flight best record
@@ -339,15 +843,44 @@
     return `${Math.round(m)} M`;
   }
 
-  // Clouds (wrap seamlessly across any distance)
+  // Volumetric Multi-Layer Clouds (Rendered in BOTH CERAH & HUJAN with dynamic weather lighting)
   const clouds = [];
-  for (let i = 0; i < 65; i++) {
+  for (let i = 0; i < 68; i++) {
+    const variant = i % 3;
+    const puffs =
+      variant === 0
+        ? [
+            { dx: -38, dy: 7, r: 26 },
+            { dx: -10, dy: -2, r: 34 },
+            { dx: 24, dy: -11, r: 42 },
+            { dx: 62, dy: -4, r: 35 },
+            { dx: 92, dy: 8, r: 25 },
+            { dx: 28, dy: 12, r: 32 }
+          ]
+        : variant === 1
+        ? [
+            { dx: -46, dy: 8, r: 24 },
+            { dx: -16, dy: -6, r: 36 },
+            { dx: 18, dy: -14, r: 44 },
+            { dx: 52, dy: -7, r: 38 },
+            { dx: 84, dy: 4, r: 30 },
+            { dx: 108, dy: 10, r: 21 }
+          ]
+        : [
+            { dx: -32, dy: 6, r: 28 },
+            { dx: 2, dy: -8, r: 38 },
+            { dx: 38, dy: -6, r: 36 },
+            { dx: 70, dy: 6, r: 28 },
+            { dx: 18, dy: 11, r: 30 }
+          ];
+
     clouds.push({
-      x: -2200 + i * 80 + Math.sin(i * 17.3) * 140,
-      y: -360 - ((i * 193) % 1350),
-      scale: 0.75 + ((i * 29) % 10) * 0.12,
+      x: -2200 + i * 78 + Math.sin(i * 17.3) * 140,
+      y: -340 - ((i * 193) % 1380),
+      scale: 0.78 + ((i * 29) % 10) * 0.12,
       speed: 8 + (i % 5) * 3,
-      layer: i % 2
+      layer: i % 2,
+      puffs
     });
   }
 
@@ -364,6 +897,8 @@
 
   // Game State
   let scene = "menu"; // "menu" | "timeflight" | "freeflight" | "score"
+  let bgmMenuOpen = false;
+  let bgmSliderPointerId = null;
 
   const state = {
     engine: false,
@@ -429,6 +964,8 @@
   };
 
   function resetFlight(mode) {
+    bgmMenuOpen = false;
+    bgmSliderPointerId = null;
     scene = mode;
     state.engine = false;
     state.throttle = 0;
@@ -480,7 +1017,19 @@
     state.elapsedTime = 0;
     state.bonusSeconds = 0;
     state.finalTime = 0;
-    state.statusMessage = "TEKAN [ENGINE] LALU TAHAN [THR +] UNTUK TAKE-OFF";
+
+    if (WEATHER_MODES[weatherIndex].id === "auto") {
+      realWeatherTimer = 0;
+      realWeatherWasRaining = false;
+      weatherBlend = 0.0;
+    }
+
+    const w = getActiveWeather();
+    state.statusMessage = w.isAuto
+      ? "REAL WEATHER AKTIF (CERAH • HUJAN 30d TIAP 2 MENIT) — TEKAN [ENGINE]"
+      : w.id === "cerah"
+      ? "TEKAN [ENGINE] LALU TAHAN [THR +] UNTUK TAKE-OFF"
+      : `CUACA ${w.label} — WASPADA JARAK PANDANG & LANDASAN BASAH`;
     state.statusTimer = 4.5;
 
     state.input.throttleUp = false;
@@ -490,7 +1039,7 @@
     state.input.brake = false;
 
     for (let i = 0; i < clouds.length; i++) {
-      clouds[i].x = -2200 + i * 80 + Math.sin(i * 17.3) * 140;
+      clouds[i].x = -2200 + i * 78 + Math.sin(i * 17.3) * 140;
     }
 
     for (const ring of skyRings) {
@@ -515,6 +1064,22 @@
     showStatus(label, 2.5);
   }
 
+  function setWeatherIndex(idx) {
+    weatherIndex = ((idx % WEATHER_MODES.length) + WEATHER_MODES.length) % WEATHER_MODES.length;
+    const mode = WEATHER_MODES[weatherIndex];
+    if (mode.id === "auto") {
+      realWeatherTimer = 0;
+      realWeatherWasRaining = false;
+    }
+    const w = getActiveWeather();
+    updateAudio(state.engine, state.rpm);
+    showStatus(`CUACA: ${mode.label} (${w.desc})`, 2.8);
+  }
+
+  function cycleWeatherMode() {
+    setWeatherIndex(weatherIndex + 1);
+  }
+
   function toggleGear() {
     if (state.crashed) return;
     if (state.onGround) {
@@ -531,15 +1096,16 @@
   // Adaptive HUD Layout for both Landscape and Portrait
   function getHudLayout() {
     if (isPortrait) {
-      const topY = 18;
+      const topY = 16;
       return {
-        menuBtn: { x: 18, y: topY, w: 72, h: 42 },
-        muteBtn: { x: 96, y: topY, w: 42, h: 42 },
-        fsBtn: { x: 144, y: topY, w: 42, h: 42 },
-        timeBtn: { x: 192, y: topY, w: 94, h: 42 },
-        horizon: { x: W - 44, y: topY + 22, r: 24 },
-        telemetry: { x: 18, y: topY + 52, w: W - 36, h: 58 },
-        bannerY: topY + 120,
+        menuBtn: { x: 14, y: topY, w: 64, h: 40 },
+        muteBtn: { x: 84, y: topY, w: 38, h: 40 },
+        fsBtn: { x: 128, y: topY, w: 38, h: 40 },
+        timeBtn: { x: 172, y: topY, w: 86, h: 40 },
+        weatherBtn: { x: 264, y: topY, w: 94, h: 40 },
+        horizon: { x: W - 40, y: topY + 20, r: 22 },
+        telemetry: { x: 14, y: topY + 48, w: W - 28, h: 56 },
+        bannerY: topY + 114,
 
         thrUpBtn: { x: 20, y: H - 196, w: 82, h: 76 },
         thrDownBtn: { x: 20, y: H - 108, w: 82, h: 76 },
@@ -557,14 +1123,20 @@
     }
 
     const topY = 18;
-    const teleW = Math.min(480, W - 430);
+    const leftEnd = 178;
+    const rightStart = W - 294;
+    const availW = Math.max(290, rightStart - leftEnd - 24);
+    const teleW = Math.min(460, availW);
+    const teleX = leftEnd + 12 + (availW - teleW) * 0.5;
+
     return {
-      menuBtn: { x: 22, y: topY, w: 76, h: 44 },
-      muteBtn: { x: 104, y: topY, w: 42, h: 44 },
-      fsBtn: { x: 152, y: topY, w: 42, h: 44 },
-      timeBtn: { x: W - 208, y: topY + 10, w: 104, h: 44 },
-      horizon: { x: W - 56, y: topY + 32, r: 34 },
-      telemetry: { x: W * 0.5 - teleW * 0.5 - 12, y: topY, w: teleW, h: 58 },
+      menuBtn: { x: 18, y: topY, w: 68, h: 44 },
+      muteBtn: { x: 92, y: topY, w: 40, h: 44 },
+      fsBtn: { x: 138, y: topY, w: 40, h: 44 },
+      weatherBtn: { x: W - 294, y: topY + 8, w: 96, h: 44 },
+      timeBtn: { x: W - 192, y: topY + 8, w: 98, h: 44 },
+      horizon: { x: W - 52, y: topY + 30, r: 32 },
+      telemetry: { x: teleX, y: topY, w: teleW, h: 58 },
       bannerY: topY + 68,
 
       thrUpBtn: { x: 24, y: H - 192, w: 84, h: 76 },
@@ -583,36 +1155,105 @@
   }
 
   function getMenuLayout() {
-    const cardW = Math.min(640, W - 36);
-    const cardH = isPortrait ? Math.min(640, H - 56) : Math.min(460, H - 32);
+    const cardW = Math.min(680, W - 32);
+    const cardH = isPortrait ? Math.min(620, H - 40) : Math.min(525, H - 24);
     const cardX = W * 0.5 - cardW * 0.5;
     const cardY = H * 0.5 - cardH * 0.5;
 
+    // Popover BGM Volume Settings Panel Layout (when bgmMenuOpen == true)
+    const popW = Math.min(cardW - 32, 430);
+    const popH = 264;
+    const popX = W * 0.5 - popW * 0.5;
+    const popY = H * 0.5 - popH * 0.5;
+    const sliderTrack = {
+      x: popX + 28,
+      y: popY + 132,
+      w: popW - 56,
+      h: 16
+    };
+    const sliderHit = {
+      x: sliderTrack.x - 16,
+      y: sliderTrack.y - 22,
+      w: sliderTrack.w + 32,
+      h: 60
+    };
+    const subGap = 10;
+    const subBtnW = (popW - 56 - subGap * 2) / 3;
+    const subBtnY = popY + 170;
+
+    const bgmPanel = {
+      box: { x: popX, y: popY, w: popW, h: popH },
+      closeBtn: { x: popX + popW - 44, y: popY + 14, w: 30, h: 30 },
+      sliderTrack,
+      sliderHit,
+      volDownBtn: { x: popX + 28, y: subBtnY, w: subBtnW, h: 36 },
+      volMuteBtn: { x: popX + 28 + subBtnW + subGap, y: subBtnY, w: subBtnW, h: 36 },
+      volUpBtn: { x: popX + 28 + (subBtnW + subGap) * 2, y: subBtnY, w: subBtnW, h: 36 },
+      doneBtn: { x: popX + 28, y: popY + popH - 48, w: popW - 56, h: 36 }
+    };
+
     if (isPortrait) {
-      const btnW = cardW - 48;
-      const btnH = 108;
+      const innerW = cardW - 44;
+      const topGap = 10;
+      const bgmW = Math.round(innerW * 0.38);
+      const timeW = innerW - bgmW - topGap;
+
+      const gap = 8;
+      const w3 = (innerW - gap * 2) / 3;
+      const weatherBtns = WEATHER_MODES.map((_, idx) => ({
+        x: cardX + 22 + idx * (w3 + gap),
+        y: cardY + 212,
+        w: w3,
+        h: 38,
+        idx
+      }));
+
+      const btnH = 94;
       return {
         cardX,
         cardY,
         cardW,
         cardH,
-        timeBtn: { x: cardX + 24, y: cardY + 150, w: btnW, h: 42 },
-        btnTime: { x: cardX + 24, y: cardY + 206, w: btnW, h: btnH },
-        btnFree: { x: cardX + 24, y: cardY + 328, w: btnW, h: btnH }
+        timeBtn: { x: cardX + 22, y: cardY + 144, w: timeW, h: 38 },
+        bgmBtn: { x: cardX + 22 + timeW + topGap, y: cardY + 144, w: bgmW, h: 38 },
+        bgmPanel,
+        weatherLabelY: cardY + 198,
+        weatherBtns,
+        btnTime: { x: cardX + 22, y: cardY + 266, w: innerW, h: btnH },
+        btnFree: { x: cardX + 22, y: cardY + 372, w: innerW, h: btnH }
       };
     }
 
+    const innerW = cardW - 48;
+    const topGap = 12;
+    const bgmW = 196;
+    const timeW = innerW - bgmW - topGap;
+
+    const wGap = 10;
+    const pillW = (innerW - wGap * 2) / 3;
+    const weatherBtns = WEATHER_MODES.map((_, idx) => ({
+      x: cardX + 24 + idx * (pillW + wGap),
+      y: cardY + 204,
+      w: pillW,
+      h: 38,
+      idx
+    }));
+
     const gap = 22;
-    const btnW = (cardW - 48 - gap) * 0.5;
-    const btnH = 118;
+    const btnW = (innerW - gap) * 0.5;
+    const btnH = 112;
     return {
       cardX,
       cardY,
       cardW,
       cardH,
-      timeBtn: { x: W * 0.5 - 145, y: cardY + 148, w: 290, h: 38 },
-      btnTime: { x: cardX + 24, y: cardY + 198, w: btnW, h: btnH },
-      btnFree: { x: cardX + 24 + btnW + gap, y: cardY + 198, w: btnW, h: btnH }
+      timeBtn: { x: cardX + 24, y: cardY + 138, w: timeW, h: 38 },
+      bgmBtn: { x: cardX + 24 + timeW + topGap, y: cardY + 138, w: bgmW, h: 38 },
+      bgmPanel,
+      weatherLabelY: cardY + 190,
+      weatherBtns,
+      btnTime: { x: cardX + 24, y: cardY + 258, w: btnW, h: btnH },
+      btnFree: { x: cardX + 24 + btnW + gap, y: cardY + 258, w: btnW, h: btnH }
     };
   }
 
@@ -644,6 +1285,13 @@
     mute: false,
     fs: false,
     time: false,
+    bgm: false,
+    bgmClose: false,
+    bgmDown: false,
+    bgmMute: false,
+    bgmUp: false,
+    weather: false,
+    weatherIdx: -1,
     engine: false,
     gear: false,
     retry: false,
@@ -658,6 +1306,13 @@
     uiPress.mute = false;
     uiPress.fs = false;
     uiPress.time = false;
+    uiPress.bgm = false;
+    uiPress.bgmClose = false;
+    uiPress.bgmDown = false;
+    uiPress.bgmMute = false;
+    uiPress.bgmUp = false;
+    uiPress.weather = false;
+    uiPress.weatherIdx = -1;
     uiPress.engine = false;
     uiPress.gear = false;
     uiPress.retry = false;
@@ -665,6 +1320,11 @@
     uiPress.menuFree = false;
     uiPress.scoreAgain = false;
     uiPress.scoreMenu = false;
+  }
+
+  function updateBgmVolumeFromPointer(ptX, sliderTrack) {
+    const ratio = (ptX - sliderTrack.x) / Math.max(1, sliderTrack.w);
+    setBgmVolume(ratio);
   }
 
   function syncTouchButtons() {
@@ -711,10 +1371,62 @@
 
     if (scene === "menu") {
       const m = getMenuLayout();
+
+      // Handle BGM Settings Popover if currently open
+      if (bgmMenuOpen) {
+        const bp = m.bgmPanel;
+        if (pointInRect(pt.x, pt.y, bp.sliderHit)) {
+          bgmSliderPointerId = id;
+          updateBgmVolumeFromPointer(pt.x, bp.sliderTrack);
+          return;
+        }
+        if (pointInRect(pt.x, pt.y, bp.volDownBtn)) {
+          uiPress.bgmDown = true;
+          setBgmVolume(audio.bgmVolume - 0.1);
+          return;
+        }
+        if (pointInRect(pt.x, pt.y, bp.volMuteBtn)) {
+          uiPress.bgmMute = true;
+          setBgmVolume(audio.bgmVolume > 0.005 ? 0 : 0.6);
+          return;
+        }
+        if (pointInRect(pt.x, pt.y, bp.volUpBtn)) {
+          uiPress.bgmUp = true;
+          setBgmVolume(audio.bgmVolume + 0.1);
+          return;
+        }
+        if (
+          pointInRect(pt.x, pt.y, bp.closeBtn) ||
+          pointInRect(pt.x, pt.y, bp.doneBtn) ||
+          !pointInRect(pt.x, pt.y, bp.box)
+        ) {
+          uiPress.bgmClose = true;
+          bgmMenuOpen = false;
+          bgmSliderPointerId = null;
+          return;
+        }
+        return;
+      }
+
+      if (pointInRect(pt.x, pt.y, m.bgmBtn)) {
+        uiPress.bgm = true;
+        bgmMenuOpen = true;
+        return;
+      }
+
       if (pointInRect(pt.x, pt.y, m.timeBtn)) {
         uiPress.time = true;
         cycleTimeMode();
-      } else if (pointInRect(pt.x, pt.y, m.btnTime)) {
+        return;
+      }
+      for (const wb of m.weatherBtns) {
+        if (pointInRect(pt.x, pt.y, wb)) {
+          uiPress.weatherIdx = wb.idx;
+          setWeatherIndex(wb.idx);
+          return;
+        }
+      }
+      if (pointInRect(pt.x, pt.y, m.btnTime)) {
         uiPress.menuTime = true;
         resetFlight("timeflight");
       } else if (pointInRect(pt.x, pt.y, m.btnFree)) {
@@ -759,6 +1471,12 @@
         return;
       }
 
+      if (pointInRect(pt.x, pt.y, hud.weatherBtn)) {
+        uiPress.weather = true;
+        cycleWeatherMode();
+        return;
+      }
+
       if (pointInRect(pt.x, pt.y, hud.timeBtn)) {
         uiPress.time = true;
         cycleTimeMode();
@@ -795,12 +1513,23 @@
 
   function handlePointerMove(clientX, clientY, id) {
     if (!pointers.has(id)) return;
-    pointers.set(id, screenToWorld(clientX, clientY));
+    const pt = screenToWorld(clientX, clientY);
+    pointers.set(id, pt);
+
+    if (scene === "menu" && bgmMenuOpen && bgmSliderPointerId === id) {
+      const m = getMenuLayout();
+      updateBgmVolumeFromPointer(pt.x, m.bgmPanel.sliderTrack);
+      return;
+    }
+
     syncTouchButtons();
   }
 
   function handlePointerUp(id) {
     pointers.delete(id);
+    if (bgmSliderPointerId === id) {
+      bgmSliderPointerId = null;
+    }
     if (pointers.size === 0) {
       clearUiPress();
     }
@@ -830,8 +1559,23 @@
     initAudio();
     keys.add(e.code);
 
+    if (scene === "menu" && bgmMenuOpen) {
+      if (e.code === "ArrowLeft" || e.code === "KeyA") {
+        setBgmVolume(audio.bgmVolume - 0.05);
+      } else if (e.code === "ArrowRight" || e.code === "KeyD") {
+        setBgmVolume(audio.bgmVolume + 0.05);
+      } else if (e.code === "Escape" || e.code === "Enter") {
+        bgmMenuOpen = false;
+      }
+      return;
+    }
+
     if (e.code === "KeyT") {
       cycleTimeMode();
+    } else if (e.code === "KeyC") {
+      cycleWeatherMode();
+    } else if (e.code === "KeyM" && scene === "menu") {
+      bgmMenuOpen = !bgmMenuOpen;
     }
 
     if (scene === "timeflight" || scene === "freeflight") {
@@ -883,11 +1627,11 @@
     }
 
     const parts = [
-      { w: 18, h: 6, color: "#f8fafc" },
-      { w: 14, h: 5, color: "#dc2626" },
+      { w: 18, h: 6, color: "#94a3b8" },
+      { w: 14, h: 5, color: "#ea580c" },
       { w: 22, h: 4, color: "#334155" },
       { w: 12, h: 12, color: "#0284c7" },
-      { w: 16, h: 5, color: "#e2e8f0" },
+      { w: 16, h: 5, color: "#cbd5e1" },
       { w: 10, h: 4, color: "#1e293b" }
     ];
     for (let i = 0; i < 12; i++) {
@@ -922,9 +1666,9 @@
     spawnCrashParticles(36);
   }
 
-  // Realistic 2D Aerodynamics & Flight Physics
+  // Realistic 2D Aerodynamics & Flight Physics (with Weather Wind & Turbulence)
   function updateFlight(dt) {
-    state.strobeTimer += dt;
+    const weather = getActiveWeather();
 
     if (state.statusTimer > 0) {
       state.statusTimer -= dt;
@@ -936,7 +1680,7 @@
 
     for (let i = state.smoke.length - 1; i >= 0; i--) {
       const s = state.smoke[i];
-      s.x += s.vx * dt;
+      s.x += (s.vx - weather.windStrength * 38) * dt;
       s.y += s.vy * dt;
       s.vx *= Math.pow(0.55, dt);
       s.vy -= 26 * dt;
@@ -947,7 +1691,7 @@
 
     for (let i = state.flames.length - 1; i >= 0; i--) {
       const f = state.flames[i];
-      f.x += f.vx * dt;
+      f.x += (f.vx - weather.windStrength * 24) * dt;
       f.y += f.vy * dt;
       f.vy -= 45 * dt;
       f.size = Math.max(1, f.size - 10 * dt);
@@ -976,7 +1720,7 @@
     }
 
     for (const c of clouds) {
-      c.x -= c.speed * dt;
+      c.x -= c.speed * (1 + weather.windStrength * 1.35) * dt;
       while (c.x < state.camX - 2500) {
         c.x += 5200;
       }
@@ -1087,11 +1831,12 @@
       const thrustAccel = state.rpm * maxThrustAccel;
       const aeroDrag = 0.00028 * state.vx * Math.abs(state.vx);
       const rollDecel = state.vx * 0.14;
+      const brakePower = weather.wetRunway ? 255 : 310;
 
       if (braking && !thrUp) {
         if (state.vx > 8) {
           state.reversing = false;
-          state.vx = Math.max(0, state.vx - (310 + aeroDrag + rollDecel) * dt);
+          state.vx = Math.max(0, state.vx - (brakePower + aeroDrag + rollDecel) * dt);
         } else {
           state.reversing = true;
           state.throttle = 0;
@@ -1132,7 +1877,14 @@
       state.stalling = state.airspeedKts < 72 || aoaDeg > 20;
       state.overspeed = state.airspeedKts > 225;
 
-      const desiredPitchRate = -state.elevator * 1.15 * controlAuthority;
+      // Subtle atmospheric turbulence during rain
+      const turbWave =
+        weather.turbulence > 0
+          ? (Math.sin(state.strobeTimer * 7.3) * 0.6 + Math.cos(state.strobeTimer * 13.1) * 0.4) *
+            weather.turbulence
+          : 0;
+
+      const desiredPitchRate = -state.elevator * 1.15 * controlAuthority + turbWave * 0.22;
       const weathervaneTorque = (gamma - state.pitch) * 0.65 * controlAuthority;
       const stallDropTorque = state.stalling ? 0.85 : 0;
 
@@ -1154,8 +1906,8 @@
       const gearDragPenalty = state.gearDeploy * 0.000018;
       const cd = 0.00030 + gearDragPenalty + (state.stalling ? 0.0011 : 0.00045 * cl * cl);
       const dragMag = cd * speedPx * speedPx;
-      const dx = -Math.cos(gamma) * dragMag;
-      const dy = -Math.sin(gamma) * dragMag;
+      const dx = -Math.cos(gamma) * dragMag - weather.windStrength * 14;
+      const dy = -Math.sin(gamma) * dragMag + turbWave * 36;
 
       const ax = tx + lx + dx;
       const ay = ty + ly + dy + gravity;
@@ -1175,8 +1927,8 @@
     state.trailTimer += dt;
     if (!state.onGround && state.airspeedKts > 115 && state.trailTimer >= 0.04) {
       state.trailTimer = 0;
-      const tailX = state.x - Math.cos(state.pitch) * 34;
-      const tailY = state.y - Math.sin(state.pitch) * 34;
+      const tailX = state.x - Math.cos(state.pitch) * 44;
+      const tailY = state.y - Math.sin(state.pitch) * 44;
       state.trails.push({ x: tailX, y: tailY, alpha: 0.45 });
     }
 
@@ -1361,8 +2113,11 @@
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, W, H);
 
-    // Twinkling Stars (appear smoothly during dusk, night, and pre-dawn)
-    const starVis = Math.max(0, Math.min(1, (env.night - 0.22) / 0.65));
+    // Clear-sky celestial elements (dimmed / hidden behind overcast cloud cover during rain)
+    const clearSkyVis = Math.max(0, 1 - env.overcast * 1.45);
+
+    // Twinkling Stars
+    const starVis = Math.max(0, Math.min(1, (env.night - 0.2) / 0.65)) * clearSkyVis;
     if (starVis > 0.01) {
       for (const s of stars) {
         const sx = ((s.nx * W * 1.4 - state.camX * 0.008) % W + W) % W;
@@ -1375,9 +2130,9 @@
       }
     }
 
-    // Glowing Moon at Night / Dusk
-    if (env.night > 0.25) {
-      const moonAlpha = Math.min(1, (env.night - 0.25) / 0.55);
+    // Glowing Moon
+    if (env.night > 0.22 && clearSkyVis > 0.02) {
+      const moonAlpha = Math.min(1, (env.night - 0.22) / 0.55) * clearSkyVis;
       const moonX = W * 0.24 - ((state.camX * 0.003) % 160);
       const moonY = Math.max(85, H * 0.22 - Math.sin(Math.min(1, env.night) * Math.PI * 0.5) * 35);
 
@@ -1390,13 +2145,11 @@
       ctx.arc(moonX, moonY, 130, 0, Math.PI * 2);
       ctx.fill();
 
-      // Moon disc
       ctx.fillStyle = `rgba(248, 250, 252, ${(0.96 * moonAlpha).toFixed(3)})`;
       ctx.beginPath();
       ctx.arc(moonX, moonY, 24, 0, Math.PI * 2);
       ctx.fill();
 
-      // Subtle lunar craters
       ctx.fillStyle = `rgba(203, 213, 225, ${(0.45 * moonAlpha).toFixed(3)})`;
       ctx.beginPath();
       ctx.arc(moonX - 7, moonY - 5, 5, 0, Math.PI * 2);
@@ -1405,38 +2158,226 @@
       ctx.fill();
     }
 
-    // Sun (rises & sets near horizon during morning/sunset, high during day)
-    if (env.night < 0.85) {
-      const sunAlpha = Math.max(0, Math.min(1, (0.85 - env.night) / 0.5));
-      const sunX = W * 0.78 - ((state.camX * 0.004) % 200);
-      const lowHorizonDrop = env.sunset * (H * 0.28);
-      const sunY = Math.min(H * 0.62, 110 + altFt * 0.02 + lowHorizonDrop);
+    // Sun & Volumetric Light Rays
+    const twilightFactor = Math.max(env.sunset, env.dawn * 0.95, env.dusk);
+    if (env.night < 0.88 && clearSkyVis > 0.02) {
+      const sunAlpha = Math.max(0, Math.min(1, (0.88 - env.night) / 0.52)) * clearSkyVis;
+      const isMorning = env.dawn > env.dusk;
+      const sunX = isMorning
+        ? W * 0.76 - ((state.camX * 0.004) % 180)
+        : W * 0.72 - ((state.camX * 0.004) % 180);
+      const lowHorizonDrop = twilightFactor * (H * 0.30);
+      const sunY = Math.min(H * 0.64, 108 + altFt * 0.02 + lowHorizonDrop);
 
-      const coreColor = env.sunset > 0.35 ? "rgba(255, 237, 213, " : "rgba(255, 253, 232, ";
-      const glowColor = env.sunset > 0.35 ? "rgba(249, 115, 22, " : "rgba(254, 240, 138, ";
+      if (twilightFactor > 0.15) {
+        const rayAlpha = Math.min(0.24, twilightFactor * 0.26 * sunAlpha);
+        const rayColor = isMorning ? "254, 215, 170" : "251, 146, 60";
+        ctx.save();
+        for (let r = 0; r < 6; r++) {
+          const baseAngle = Math.PI * 0.58 + (r - 2.5) * 0.19 + Math.sin(state.strobeTimer * 0.35 + r) * 0.02;
+          const spread = 0.065 + (r % 2) * 0.025;
+          const rayLen = Math.max(W, H) * 1.15;
 
-      const sunGrad = ctx.createRadialGradient(sunX, sunY, 10, sunX, sunY, 175);
-      sunGrad.addColorStop(0, `${coreColor}${(0.95 * sunAlpha).toFixed(3)})`);
-      sunGrad.addColorStop(0.28, `${glowColor}${(0.48 * sunAlpha).toFixed(3)})`);
+          const rayGrad = ctx.createLinearGradient(
+            sunX,
+            sunY,
+            sunX + Math.cos(baseAngle) * rayLen,
+            sunY + Math.sin(baseAngle) * rayLen
+          );
+          rayGrad.addColorStop(0, `rgba(${rayColor}, ${(rayAlpha * 1.25).toFixed(3)})`);
+          rayGrad.addColorStop(0.55, `rgba(${rayColor}, ${(rayAlpha * 0.45).toFixed(3)})`);
+          rayGrad.addColorStop(1, `rgba(${rayColor}, 0)`);
+
+          ctx.fillStyle = rayGrad;
+          ctx.beginPath();
+          ctx.moveTo(sunX, sunY);
+          ctx.lineTo(
+            sunX + Math.cos(baseAngle - spread) * rayLen,
+            sunY + Math.sin(baseAngle - spread) * rayLen
+          );
+          ctx.lineTo(
+            sunX + Math.cos(baseAngle + spread) * rayLen,
+            sunY + Math.sin(baseAngle + spread) * rayLen
+          );
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+
+      const coreColor =
+        isMorning && env.dawn > 0.25
+          ? "rgba(255, 247, 237, "
+          : env.sunset > 0.35
+          ? "rgba(255, 237, 213, "
+          : "rgba(255, 253, 232, ";
+      const glowColor =
+        isMorning && env.dawn > 0.25
+          ? "rgba(253, 186, 116, "
+          : env.sunset > 0.35
+          ? "rgba(249, 115, 22, "
+          : "rgba(254, 240, 138, ";
+
+      const haloRadius = 175 + twilightFactor * 55;
+      const sunGrad = ctx.createRadialGradient(sunX, sunY, 10, sunX, sunY, haloRadius);
+      sunGrad.addColorStop(0, `${coreColor}${(0.96 * sunAlpha).toFixed(3)})`);
+      sunGrad.addColorStop(0.28, `${glowColor}${(0.52 * sunAlpha).toFixed(3)})`);
+      sunGrad.addColorStop(0.65, `${glowColor}${(0.16 * sunAlpha).toFixed(3)})`);
       sunGrad.addColorStop(1, `${glowColor}0)`);
       ctx.fillStyle = sunGrad;
       ctx.beginPath();
-      ctx.arc(sunX, sunY, 175, 0, Math.PI * 2);
+      ctx.arc(sunX, sunY, haloRadius, 0, Math.PI * 2);
       ctx.fill();
     }
 
-    // Warm Sunset / Sunrise Horizon Glow Band
-    if (env.sunset > 0.05) {
-      const bandGrad = ctx.createLinearGradient(0, H * 0.55, 0, H);
+    // Warm Horizon Atmospheric Glow Band
+    if (twilightFactor > 0.05 && clearSkyVis > 0.05) {
+      const bandGrad = ctx.createLinearGradient(0, H * 0.48, 0, H);
       bandGrad.addColorStop(0, "rgba(251, 146, 60, 0)");
-      bandGrad.addColorStop(1, `rgba(249, 115, 22, ${(env.sunset * 0.34).toFixed(3)})`);
+      if (env.dawn > env.dusk) {
+        bandGrad.addColorStop(0.65, `rgba(253, 186, 116, ${(env.dawn * 0.26 * clearSkyVis).toFixed(3)})`);
+        bandGrad.addColorStop(1, `rgba(244, 114, 182, ${(env.dawn * 0.22 * clearSkyVis).toFixed(3)})`);
+      } else {
+        bandGrad.addColorStop(0.65, `rgba(249, 115, 22, ${(twilightFactor * 0.34 * clearSkyVis).toFixed(3)})`);
+        bandGrad.addColorStop(1, `rgba(190, 24, 93, ${(env.dusk * 0.20 * clearSkyVis).toFixed(3)})`);
+      }
       ctx.fillStyle = bandGrad;
-      ctx.fillRect(0, H * 0.55, W, H * 0.45);
+      ctx.fillRect(0, H * 0.48, W, H * 0.52);
+    }
+
+    // Soft High-Altitude Overcast Cloud Veil at the Top (Smoothly fades in during rain)
+    if (env.overcast > 0.02) {
+      drawGatheredTopClouds(env);
     }
   }
 
-  function drawParallaxMountains(env) {
-    const horizonScreenY = H * 0.5 - state.camY * state.camZoom;
+  function drawGatheredTopClouds(env) {
+    const w = env.weather;
+    const overcastRatio = Math.min(1, env.overcast / 0.62);
+
+    let upperCloud = [68, 82, 102];
+    let lowerCloud = [98, 114, 134];
+
+    if (env.night > 0) {
+      upperCloud = lerpRgb(upperCloud, [10, 16, 28], env.night * 0.85);
+      lowerCloud = lerpRgb(lowerCloud, [16, 24, 40], env.night * 0.85);
+    }
+
+    const ceilingHeight = 96;
+    const topAlpha = 0.42 * overcastRatio;
+
+    const canopyGrad = ctx.createLinearGradient(0, 0, 0, ceilingHeight);
+    canopyGrad.addColorStop(0, rgbStr(upperCloud, topAlpha));
+    canopyGrad.addColorStop(0.55, rgbStr(lowerCloud, topAlpha * 0.65));
+    canopyGrad.addColorStop(1, rgbStr(lowerCloud, 0));
+    ctx.fillStyle = canopyGrad;
+    ctx.fillRect(0, 0, W, ceilingHeight);
+
+    const drift = state.camX * 0.05 + state.strobeTimer * (10 + w.windStrength * 20);
+    const step = 135;
+    const startX = -step * 2;
+    const endX = W + step * 2;
+
+    ctx.fillStyle = rgbStr(upperCloud, topAlpha * 0.5);
+    ctx.beginPath();
+    for (let sx = startX; sx <= endX; sx += step) {
+      const worldIndex = Math.floor((sx + drift * 0.6) / step);
+      const offset = ((sx + drift * 0.6) % step + step) % step;
+      const drawX = sx - offset + step * 0.5;
+      const wave = Math.sin(worldIndex * 1.7) * 12 + Math.cos(worldIndex * 2.9) * 7;
+      const puffY = 26 + wave * 0.45;
+      const puffR = 54 + Math.abs(Math.sin(worldIndex * 3.1)) * 16;
+      ctx.moveTo(drawX + puffR, puffY);
+      ctx.arc(drawX, puffY, puffR, 0, Math.PI * 2);
+    }
+    ctx.fill();
+  }
+
+  function drawRainAndWeatherMist(env) {
+    const w = env.weather;
+    if (w.rainCount <= 0 && w.mistAlpha <= 0) return;
+
+    // Atmospheric low-visibility rain mist
+    if (w.mistAlpha > 0) {
+      const mistCol = lerpRgb([186, 202, 220], [18, 28, 44], env.night * 0.85);
+      const mistGrad = ctx.createLinearGradient(0, H * 0.35, 0, H);
+      mistGrad.addColorStop(0, rgbStr(mistCol, 0));
+      mistGrad.addColorStop(1, rgbStr(mistCol, w.mistAlpha));
+      ctx.fillStyle = mistGrad;
+      ctx.fillRect(0, H * 0.35, W, H * 0.65);
+    }
+
+    // Aircraft-Velocity-Responsive Rain Streaks (2 depth passes for 2.5D realism)
+    if (w.rainCount > 0) {
+      const exposure = 0.026; // Motion-blur streak persistence time (seconds)
+      const maxStreak = 42;
+
+      const farCol =
+        env.night > 0.5
+          ? `rgba(186, 214, 242, ${(w.rainAlpha * 0.58).toFixed(2)})`
+          : `rgba(226, 238, 252, ${(w.rainAlpha * 0.72).toFixed(2)})`;
+      const nearCol =
+        env.night > 0.5
+          ? `rgba(205, 228, 250, ${(w.rainAlpha * 0.85).toFixed(2)})`
+          : `rgba(240, 248, 255, ${w.rainAlpha.toFixed(2)})`;
+
+      ctx.save();
+      ctx.lineCap = "round";
+
+      // Pass 1: Background finer raindrops
+      ctx.strokeStyle = farCol;
+      ctx.lineWidth = 1.05;
+      ctx.beginPath();
+      for (let i = 0; i < w.rainCount; i++) {
+        const d = rainDrops[i];
+        if (d.depth >= 0.95) continue;
+
+        let dx = d.relVx * exposure;
+        let dy = d.relVy * exposure;
+        const len = Math.hypot(dx, dy);
+        if (len > maxStreak) {
+          const scale = maxStreak / len;
+          dx *= scale;
+          dy *= scale;
+        }
+
+        const rx = d.nx * W;
+        const ry = d.ny * H;
+        ctx.moveTo(rx, ry);
+        ctx.lineTo(rx + dx, ry + dy);
+      }
+      ctx.stroke();
+
+      // Pass 2: Foreground closer raindrops
+      ctx.strokeStyle = nearCol;
+      ctx.lineWidth = 1.55;
+      ctx.beginPath();
+      for (let i = 0; i < w.rainCount; i++) {
+        const d = rainDrops[i];
+        if (d.depth < 0.95) continue;
+
+        let dx = d.relVx * exposure;
+        let dy = d.relVy * exposure;
+        const len = Math.hypot(dx, dy);
+        if (len > maxStreak) {
+          const scale = maxStreak / len;
+          dx *= scale;
+          dy *= scale;
+        }
+
+        const rx = d.nx * W;
+        const ry = d.ny * H;
+        ctx.moveTo(rx, ry);
+        ctx.lineTo(rx + dx, ry + dy);
+      }
+      ctx.stroke();
+
+      ctx.restore();
+    }
+  }
+
+  function drawParallaxMountains(env, customHorizonY = null) {
+    const horizonScreenY = customHorizonY !== null ? customHorizonY : H * 0.5 - state.camY * state.camZoom;
 
     let farCol = [91, 134, 181];
     let nearCol = [59, 110, 140];
@@ -1445,11 +2386,20 @@
       farCol = lerpRgb(farCol, [118, 68, 96], env.sunset);
       nearCol = lerpRgb(nearCol, [76, 42, 68], env.sunset);
     }
+    if (env.dawn > 0) {
+      farCol = lerpRgb(farCol, [132, 86, 118], env.dawn * 0.65);
+      nearCol = lerpRgb(nearCol, [82, 54, 86], env.dawn * 0.65);
+    }
+    if (env.overcast > 0) {
+      farCol = lerpRgb(farCol, [74, 88, 108], env.overcast * 0.85);
+      nearCol = lerpRgb(nearCol, [52, 66, 84], env.overcast * 0.85);
+    }
     if (env.night > 0) {
       farCol = lerpRgb(farCol, [13, 24, 48], env.night);
       nearCol = lerpRgb(nearCol, [8, 16, 34], env.night);
     }
 
+    // Far Mountain Range
     ctx.fillStyle = rgbStr(farCol);
     ctx.beginPath();
     ctx.moveTo(0, H);
@@ -1457,52 +2407,240 @@
     const start1 = Math.floor((state.camX * 0.14 - W) / step1) * step1;
     for (let wx = start1; wx <= start1 + W + step1 * 3; wx += step1) {
       const sx = wx - state.camX * 0.14 + W * 0.5;
-      const peakH = 140 + Math.abs(Math.sin(wx * 0.0031) * 165 + Math.cos(wx * 0.0017) * 85);
-      ctx.lineTo(sx, horizonScreenY - peakH * 0.65);
+      const peakH = 155 + Math.abs(Math.sin(wx * 0.0031) * 175 + Math.cos(wx * 0.0017) * 90);
+      ctx.lineTo(sx, horizonScreenY - peakH * 0.68);
     }
     ctx.lineTo(W, H);
     ctx.closePath();
     ctx.fill();
 
+    // Warm Sunset / Dawn Rim Glow on Mountain Ridge
+    const ridgeGlow = Math.max(env.dusk, env.dawn * 0.9);
+    if (ridgeGlow > 0.1) {
+      ctx.strokeStyle =
+        env.dawn > env.dusk
+          ? `rgba(254, 215, 170, ${(ridgeGlow * 0.42).toFixed(3)})`
+          : `rgba(251, 146, 60, ${(ridgeGlow * 0.48).toFixed(3)})`;
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      for (let wx = start1; wx <= start1 + W + step1 * 3; wx += step1) {
+        const sx = wx - state.camX * 0.14 + W * 0.5;
+        const peakH = 155 + Math.abs(Math.sin(wx * 0.0031) * 175 + Math.cos(wx * 0.0017) * 90);
+        const py = horizonScreenY - peakH * 0.68;
+        if (wx === start1) ctx.moveTo(sx, py);
+        else ctx.lineTo(sx, py);
+      }
+      ctx.stroke();
+    }
+
+    // Near Foothills
     ctx.fillStyle = rgbStr(nearCol);
     ctx.beginPath();
     ctx.moveTo(0, H);
     const step2 = 160;
-    const start2 = Math.floor((state.camX * 0.32 - W) / step2) * step2;
+    const start2 = Math.floor((state.camX * 0.30 - W) / step2) * step2;
     for (let wx = start2; wx <= start2 + W + step2 * 3; wx += step2) {
-      const sx = wx - state.camX * 0.32 + W * 0.5;
-      const hillH = 65 + Math.abs(Math.sin(wx * 0.0052 + 1.4) * 95);
-      ctx.lineTo(sx, horizonScreenY - hillH * 0.55);
+      const sx = wx - state.camX * 0.30 + W * 0.5;
+      const hillH = 72 + Math.abs(Math.sin(wx * 0.0052 + 1.4) * 98);
+      ctx.lineTo(sx, horizonScreenY - hillH * 0.56);
     }
     ctx.lineTo(W, H);
     ctx.closePath();
     ctx.fill();
   }
 
-  function drawCloud(c, env) {
-    ctx.save();
-    ctx.translate(c.x, c.y);
-    ctx.scale(c.scale, c.scale);
+  // Low-Rise City Skyline in Front of Mountains
+  function drawCitySkyline(env, customHorizonY = null) {
+    const horizonScreenY = customHorizonY !== null ? customHorizonY : H * 0.5 - state.camY * state.camZoom;
+    const parallax = 0.46;
+    const blockW = 240;
+    const startBlock = Math.floor((state.camX * parallax - W) / blockW) * blockW;
+    const endBlock = startBlock + W + blockW * 3;
 
-    let cloudCol = c.layer === 0 ? [255, 255, 255] : [241, 245, 249];
-    let cloudAlpha = c.layer === 0 ? 0.86 : 0.62;
+    const twilightGlow = Math.max(env.dusk, env.dawn * 0.85, env.night * 0.65);
+    if (twilightGlow > 0.12) {
+      const hazeGrad = ctx.createLinearGradient(0, horizonScreenY - 78, 0, horizonScreenY + 12);
+      hazeGrad.addColorStop(0, "rgba(251, 191, 36, 0)");
+      hazeGrad.addColorStop(
+        0.75,
+        env.night > 0.65
+          ? `rgba(245, 158, 11, ${(env.night * 0.16).toFixed(3)})`
+          : `rgba(251, 146, 60, ${(twilightGlow * 0.24).toFixed(3)})`
+      );
+      hazeGrad.addColorStop(1, "rgba(251, 191, 36, 0)");
+      ctx.fillStyle = hazeGrad;
+      ctx.fillRect(0, horizonScreenY - 78, W, 90);
+    }
 
+    let bldgBack = [46, 78, 112];
+    let bldgFront = [34, 60, 90];
     if (env.sunset > 0) {
-      cloudCol = lerpRgb(cloudCol, [254, 196, 146], env.sunset * 0.85);
+      bldgBack = lerpRgb(bldgBack, [58, 36, 62], env.sunset * 0.85);
+      bldgFront = lerpRgb(bldgFront, [42, 26, 48], env.sunset * 0.85);
+    }
+    if (env.overcast > 0) {
+      bldgBack = lerpRgb(bldgBack, [36, 46, 62], env.overcast * 0.85);
+      bldgFront = lerpRgb(bldgFront, [26, 34, 48], env.overcast * 0.85);
     }
     if (env.night > 0) {
-      cloudCol = lerpRgb(cloudCol, [51, 65, 92], env.night);
-      cloudAlpha = lerp(cloudAlpha, c.layer === 0 ? 0.32 : 0.2, env.night);
+      bldgBack = lerpRgb(bldgBack, [12, 20, 38], env.night);
+      bldgFront = lerpRgb(bldgFront, [8, 14, 28], env.night);
     }
 
-    ctx.fillStyle = rgbStr(cloudCol, cloudAlpha);
+    const windowGlow = Math.max(env.lowLight, env.dusk * 0.88, env.dawn * 0.62);
+
+    for (let bx = startBlock; bx <= endBlock; bx += blockW) {
+      const idx = Math.round(bx / blockW);
+      const clusterWave = Math.sin(idx * 0.72) + Math.cos(idx * 0.31);
+      if (clusterWave < -0.55) continue;
+
+      const screenBaseX = bx - state.camX * parallax + W * 0.5;
+      const bldgCount = 5;
+
+      for (let i = 0; i < bldgCount; i++) {
+        const seed = Math.abs(Math.sin(idx * 19.37 + i * 7.91));
+        const seed2 = Math.abs(Math.cos(idx * 11.13 + i * 13.7));
+
+        const bw = 24 + Math.round(seed * 18);
+        const bh = 16 + Math.round(seed2 * 38);
+        const offsetX = i * 44 + Math.round(seed * 8);
+        const x = screenBaseX + offsetX;
+        const y = horizonScreenY - bh;
+
+        ctx.fillStyle = i % 2 === 0 ? rgbStr(bldgBack) : rgbStr(bldgFront);
+        ctx.fillRect(x, y, bw, bh + 18);
+
+        if (twilightGlow > 0.18 && env.night < 0.85) {
+          ctx.fillStyle =
+            env.dawn > env.dusk
+              ? `rgba(254, 215, 170, ${(twilightGlow * 0.35).toFixed(3)})`
+              : `rgba(251, 146, 60, ${(twilightGlow * 0.42).toFixed(3)})`;
+          ctx.fillRect(x, y, bw, 1.8);
+        }
+
+        if (bh > 42 && seed > 0.55) {
+          ctx.fillStyle = rgbStr(bldgFront);
+          ctx.fillRect(x + bw * 0.3, y - 5, bw * 0.4, 5);
+          ctx.fillRect(x + bw * 0.5 - 0.8, y - 13, 1.6, 8);
+
+          if (windowGlow > 0.25 && Math.floor(state.strobeTimer * 2 + i) % 2 === 0) {
+            ctx.fillStyle = `rgba(239, 68, 68, ${(windowGlow * 0.85).toFixed(2)})`;
+            ctx.beginPath();
+            ctx.arc(x + bw * 0.5, y - 14, 1.8, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+
+        if (windowGlow > 0.14 && bh >= 22) {
+          const cols = Math.max(2, Math.floor((bw - 8) / 6));
+          const rows = Math.max(2, Math.floor((bh - 8) / 7));
+          for (let r = 0; r < rows; r++) {
+            for (let c = 0; c < cols; c++) {
+              const winHash = (Math.abs(idx * 3 + i * 5 + r * 7 + c * 11)) % 7;
+              if (winHash <= 2) {
+                const wx = x + 4 + c * 6;
+                const wy = y + 5 + r * 7;
+                ctx.fillStyle =
+                  winHash === 0
+                    ? `rgba(253, 224, 71, ${(windowGlow * 0.82).toFixed(2)})`
+                    : winHash === 1
+                    ? `rgba(253, 186, 116, ${(windowGlow * 0.72).toFixed(2)})`
+                    : `rgba(224, 242, 254, ${(windowGlow * 0.65).toFixed(2)})`;
+                ctx.fillRect(wx, wy, 3, 3.5);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Realistic Volumetric Multi-Layer Clouds (Rendered in BOTH CERAH & HUJAN)
+  function drawCloud(c, env) {
+    const isRain = env.weather.id === "hujan" || env.overcast > 0.25;
+    const overcastAmt = env.overcast;
+
+    ctx.save();
+    ctx.translate(c.x, c.y);
+
+    // Rain clouds stretch horizontally into heavier stratocumulus / nimbostratus formations
+    const stretchX = 1 + overcastAmt * 0.36;
+    ctx.scale(c.scale * stretchX, c.scale);
+
+    // Top crown color (lit by sky/sun) vs bottom belly color (shaded cloud base)
+    let topCol = c.layer === 0 ? [255, 255, 255] : [241, 245, 249];
+    let bottomCol = c.layer === 0 ? [203, 213, 225] : [186, 198, 214];
+    let cloudAlpha = c.layer === 0 ? 0.90 : 0.66;
+
+    if (env.sunset > 0) {
+      topCol = lerpRgb(topCol, [254, 205, 158], env.sunset * 0.85);
+      bottomCol = lerpRgb(bottomCol, [180, 112, 118], env.sunset * 0.78);
+    }
+    if (env.dawn > 0) {
+      topCol = lerpRgb(topCol, [254, 222, 196], env.dawn * 0.75);
+      bottomCol = lerpRgb(bottomCol, [176, 134, 152], env.dawn * 0.68);
+    }
+
+    // Overcast / Rain Darkening (Awan Mendung)
+    if (overcastAmt > 0) {
+      const stormTop = c.layer === 0 ? [122, 136, 156] : [104, 118, 138];
+      const stormBottom = c.layer === 0 ? [48, 60, 78] : [60, 72, 92];
+      const stormBlend = Math.min(1, overcastAmt * 1.45);
+
+      topCol = lerpRgb(topCol, stormTop, stormBlend);
+      bottomCol = lerpRgb(bottomCol, stormBottom, stormBlend);
+      cloudAlpha = lerp(cloudAlpha, c.layer === 0 ? 0.94 : 0.76, stormBlend);
+    }
+
+    if (env.night > 0) {
+      topCol = lerpRgb(topCol, isRain ? [22, 32, 48] : [54, 68, 96], env.night);
+      bottomCol = lerpRgb(bottomCol, isRain ? [11, 17, 28] : [26, 36, 56], env.night);
+      cloudAlpha = lerp(
+        cloudAlpha,
+        c.layer === 0 ? (isRain ? 0.62 : 0.38) : isRain ? 0.44 : 0.24,
+        env.night
+      );
+    }
+
+    // Soft underbelly shadow layer for realistic 3D thickness
+    ctx.fillStyle = rgbStr(bottomCol, cloudAlpha * 0.55);
     ctx.beginPath();
-    ctx.arc(0, 0, 34, 0, Math.PI * 2);
-    ctx.arc(32, -10, 42, 0, Math.PI * 2);
-    ctx.arc(72, -4, 36, 0, Math.PI * 2);
-    ctx.arc(102, 8, 26, 0, Math.PI * 2);
-    ctx.arc(-30, 8, 26, 0, Math.PI * 2);
+    ctx.ellipse(26, 18, 72, 16, 0, 0, Math.PI * 2);
     ctx.fill();
+
+    // Vertical 3D lighting gradient across the main cloud puffs
+    const grad = ctx.createLinearGradient(0, -56, 0, 38);
+    grad.addColorStop(0, rgbStr(topCol, cloudAlpha));
+    grad.addColorStop(0.62, rgbStr(lerpRgb(topCol, bottomCol, 0.35), cloudAlpha));
+    grad.addColorStop(1, rgbStr(bottomCol, cloudAlpha));
+
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    for (const p of c.puffs) {
+      ctx.moveTo(p.dx + p.r, p.dy);
+      ctx.arc(p.dx, p.dy, p.r, 0, Math.PI * 2);
+    }
+    ctx.fill();
+
+    // Subtle upper rim highlight (bright sunlight in Cerah, diffused sky-glow in Hujan)
+    const rimAlpha = isRain
+      ? (1 - env.night * 0.7) * 0.16
+      : (1 - env.night * 0.75) * 0.34;
+    if (rimAlpha > 0.02) {
+      ctx.fillStyle = rgbStr(
+        isRain ? lerpRgb(topCol, [215, 226, 240], 0.45) : [255, 255, 255],
+        rimAlpha
+      );
+      ctx.beginPath();
+      for (let i = 1; i < Math.min(4, c.puffs.length); i++) {
+        const p = c.puffs[i];
+        const rInner = p.r * 0.76;
+        ctx.moveTo(p.dx + rInner, p.dy - 4);
+        ctx.arc(p.dx, p.dy - 4, rInner, 0, Math.PI * 2);
+      }
+      ctx.fill();
+    }
+
     ctx.restore();
   }
 
@@ -1515,6 +2653,14 @@
     if (env.sunset > 0) {
       grassTop = lerpRgb(grassTop, [74, 112, 52], env.sunset * 0.65);
       grassDeep = lerpRgb(grassDeep, [52, 84, 38], env.sunset * 0.65);
+    }
+    if (env.dawn > 0) {
+      grassTop = lerpRgb(grassTop, [54, 118, 68], env.dawn * 0.5);
+      grassDeep = lerpRgb(grassDeep, [38, 88, 50], env.dawn * 0.5);
+    }
+    if (env.overcast > 0) {
+      grassTop = lerpRgb(grassTop, [18, 82, 46], env.overcast * 0.65);
+      grassDeep = lerpRgb(grassDeep, [14, 62, 36], env.overcast * 0.65);
     }
     if (env.night > 0) {
       grassTop = lerpRgb(grassTop, [8, 36, 22], env.night);
@@ -1531,7 +2677,7 @@
     for (let mx = firstMark; mx <= viewRight; mx += 500 * PIXELS_PER_METER) {
       const meters = Math.round(mx / PIXELS_PER_METER);
       if (meters < 0) continue;
-      ctx.fillStyle = env.night > 0.5 ? "rgba(255,255,255,0.35)" : "rgba(255,255,255,0.6)";
+      ctx.fillStyle = env.lowLight > 0.5 ? "rgba(255,255,255,0.35)" : "rgba(255,255,255,0.6)";
       ctx.fillRect(mx - 1, GROUND_Y, 2, 14);
       ctx.font = "bold 12px monospace";
       ctx.textAlign = "center";
@@ -1542,6 +2688,8 @@
 
     const startIdx = Math.max(0, Math.floor((viewLeft - 3200) / AIRPORT_SPACING_PX));
     const endIdx = Math.max(0, Math.ceil((viewRight + 1000) / AIRPORT_SPACING_PX));
+    const lowLightFactor = Math.max(env.lowLight, env.dusk * 0.85, env.dawn * 0.75);
+    const windSpeed = env.weather.windStrength;
 
     for (let idx = startIdx; idx <= endIdx; idx++) {
       const ap = getAirportByIndex(idx);
@@ -1551,25 +2699,25 @@
 
       // Hangar
       const hx = ap.towerX - 180;
-      ctx.fillStyle = env.night > 0.5 ? "#1e293b" : "#475569";
+      ctx.fillStyle = env.lowLight > 0.5 ? "#1e293b" : "#475569";
       ctx.fillRect(hx, -78, 130, 78);
-      ctx.fillStyle = env.night > 0.5 ? "#0f172a" : "#1e293b";
+      ctx.fillStyle = env.lowLight > 0.5 ? "#0f172a" : "#1e293b";
       ctx.beginPath();
       ctx.arc(hx + 65, -78, 65, Math.PI, 0);
       ctx.fill();
-      ctx.fillStyle = env.night > 0.5 ? "#334155" : "#94a3b8";
+      ctx.fillStyle = env.lowLight > 0.5 ? "#334155" : "#94a3b8";
       ctx.fillRect(hx + 20, -52, 90, 52);
 
-      // Hangar warm interior lights at night/dusk
-      if (env.night > 0.35) {
-        ctx.fillStyle = `rgba(253, 224, 71, ${(env.night * 0.75).toFixed(2)})`;
+      // Hangar warm interior lights at dusk / night / dawn / rain
+      if (lowLightFactor > 0.25) {
+        ctx.fillStyle = `rgba(253, 224, 71, ${(lowLightFactor * 0.78).toFixed(2)})`;
         ctx.fillRect(hx + 32, -40, 24, 14);
         ctx.fillRect(hx + 74, -40, 24, 14);
       }
 
       // Control Tower
       const tx = ap.towerX;
-      ctx.fillStyle = env.night > 0.5 ? "#64748b" : "#e2e8f0";
+      ctx.fillStyle = env.lowLight > 0.5 ? "#64748b" : "#e2e8f0";
       ctx.fillRect(tx - 16, -135, 32, 135);
       ctx.fillStyle = "#0f172a";
       ctx.beginPath();
@@ -1579,7 +2727,7 @@
       ctx.lineTo(tx - 22, -162);
       ctx.closePath();
       ctx.fill();
-      ctx.fillStyle = env.night > 0.35 ? "#fef08a" : "#38bdf8";
+      ctx.fillStyle = lowLightFactor > 0.25 ? "#fef08a" : "#38bdf8";
       ctx.fillRect(tx - 21, -156, 42, 14);
 
       ctx.strokeStyle = "#f8fafc";
@@ -1589,12 +2737,12 @@
       ctx.lineTo(tx, -184);
       ctx.stroke();
 
-      // Flashing Red Tower Beacon at Night/Dusk
+      // Flashing Red Tower Beacon at Dusk / Night / Dawn / Rain
       const beaconOn = Math.floor(state.strobeTimer * 2.5) % 2 === 0;
-      if (env.night > 0.25 && beaconOn) {
-        ctx.fillStyle = "rgba(239, 68, 68, 0.35)";
+      if (lowLightFactor > 0.2 && beaconOn) {
+        ctx.fillStyle = "rgba(239, 68, 68, 0.38)";
         ctx.beginPath();
-        ctx.arc(tx, -186, 12, 0, Math.PI * 2);
+        ctx.arc(tx, -186, 13, 0, Math.PI * 2);
         ctx.fill();
         ctx.fillStyle = "#ef4444";
         ctx.beginPath();
@@ -1620,27 +2768,30 @@
       ctx.moveTo(wx, 0);
       ctx.lineTo(wx, -56);
       ctx.stroke();
+
+      const sockLift = (1 - windSpeed) * 14;
+      const sockFlutter = Math.sin(state.strobeTimer * (6 + windSpeed * 14)) * (2.5 + windSpeed * 4);
       ctx.fillStyle = "#f97316";
       ctx.beginPath();
       ctx.moveTo(wx, -56);
-      ctx.lineTo(wx + 34, -50 + Math.sin(state.strobeTimer * 6) * 3);
-      ctx.lineTo(wx + 34, -42 + Math.sin(state.strobeTimer * 6) * 3);
+      ctx.lineTo(wx + 34, -56 + sockLift + sockFlutter);
+      ctx.lineTo(wx + 34, -48 + sockLift + sockFlutter);
       ctx.lineTo(wx, -46);
       ctx.closePath();
       ctx.fill();
 
-      // Runway Asphalt
-      ctx.fillStyle = env.night > 0.5 ? "#0f172a" : "#1e293b";
+      // Runway Asphalt (darker wet sheen when raining)
+      ctx.fillStyle = env.weather.wetRunway ? "#0b1220" : env.lowLight > 0.5 ? "#0f172a" : "#1e293b";
       ctx.fillRect(ap.startX, GROUND_Y - 2, rwW, 18);
 
       // Centerline Dashes
-      ctx.fillStyle = env.night > 0.5 ? "#cbd5e1" : "#f8fafc";
+      ctx.fillStyle = env.lowLight > 0.5 ? "#cbd5e1" : "#f8fafc";
       for (let lx = ap.startX + 40; lx < ap.endX - 40; lx += 75) {
         ctx.fillRect(lx, GROUND_Y + 4, 38, 4);
       }
 
-      // Runway Edge Lights (Glow brightly at night & dusk for clear visibility!)
-      const glowAlpha = Math.max(0, (env.night - 0.2) * 0.42);
+      // Runway Edge Lights
+      const glowAlpha = Math.max(0, (lowLightFactor - 0.15) * 0.48);
       for (let lx = ap.startX; lx <= ap.endX; lx += 160) {
         const isStart = lx < ap.startX + 350;
         const isEnd = lx > ap.endX - 350;
@@ -1653,13 +2804,13 @@
             ? `rgba(239, 68, 68, ${glowAlpha.toFixed(2)})`
             : `rgba(250, 204, 21, ${glowAlpha.toFixed(2)})`;
           ctx.beginPath();
-          ctx.arc(lx, GROUND_Y - 4, 13, 0, Math.PI * 2);
+          ctx.arc(lx, GROUND_Y - 4, 14, 0, Math.PI * 2);
           ctx.fill();
         }
 
         ctx.fillStyle = lightColor;
         ctx.beginPath();
-        ctx.arc(lx, GROUND_Y - 4, env.night > 0.4 ? 3.8 : 3, 0, Math.PI * 2);
+        ctx.arc(lx, GROUND_Y - 4, lowLightFactor > 0.35 ? 3.8 : 3, 0, Math.PI * 2);
         ctx.fill();
       }
     }
@@ -1687,10 +2838,11 @@
     }
   }
 
+  // Wreckage matching the Dogfight Trainer Jet
   function drawWreckedAircraft() {
     ctx.fillStyle = "rgba(15, 23, 42, 0.65)";
     ctx.beginPath();
-    ctx.ellipse(state.x, GROUND_Y + 2, 68, 7, 0, 0, Math.PI * 2);
+    ctx.ellipse(state.x, GROUND_Y + 2, 72, 7, 0, 0, Math.PI * 2);
     ctx.fill();
 
     for (const d of state.debris) {
@@ -1702,84 +2854,77 @@
       ctx.restore();
     }
 
+    // Detached swept fighter tail section
     ctx.save();
-    ctx.translate(state.x - 38, state.y + 3);
-    ctx.rotate(-0.34);
+    ctx.translate(state.x - 40, state.y + 3);
+    ctx.rotate(-0.36);
 
-    ctx.fillStyle = "#991b1b";
+    ctx.fillStyle = "#64748b";
     ctx.beginPath();
-    ctx.moveTo(6, -2);
-    ctx.lineTo(-14, -22);
-    ctx.lineTo(-18, -21);
-    ctx.lineTo(-11, 4);
+    ctx.moveTo(8, -2);
+    ctx.lineTo(-14, -25);
+    ctx.lineTo(-22, -25);
+    ctx.lineTo(-14, 4);
     ctx.closePath();
     ctx.fill();
 
-    ctx.fillStyle = "#cbd5e1";
+    ctx.fillStyle = "#ea580c";
+    ctx.fillRect(-17, -18, 12, 5);
+
+    ctx.fillStyle = "#94a3b8";
     ctx.beginPath();
-    ctx.moveTo(12, -5);
-    ctx.lineTo(-14, -4);
-    ctx.lineTo(-14, 5);
-    ctx.lineTo(10, 7);
+    ctx.moveTo(14, -5);
+    ctx.lineTo(-16, -4);
+    ctx.lineTo(-16, 5);
+    ctx.lineTo(12, 7);
     ctx.closePath();
     ctx.fill();
 
     ctx.fillStyle = "#1e293b";
-    ctx.fillRect(8, -5, 5, 12);
+    ctx.fillRect(-20, -4, 6, 9);
     ctx.restore();
 
+    // Forward dogfight trainer fuselage & tandem canopy
     ctx.save();
-    ctx.translate(state.x + 12, state.y + 4);
-    ctx.rotate(0.16);
+    ctx.translate(state.x + 14, state.y + 4);
+    ctx.rotate(0.15);
 
-    ctx.fillStyle = "#e2e8f0";
+    ctx.fillStyle = "#94a3b8";
     ctx.beginPath();
-    ctx.moveTo(34, 0);
-    ctx.quadraticCurveTo(20, -13, -8, -13);
-    ctx.lineTo(-22, -7);
-    ctx.lineTo(-20, 8);
-    ctx.lineTo(-4, 10);
-    ctx.quadraticCurveTo(22, 10, 34, 2);
+    ctx.moveTo(42, 1);
+    ctx.lineTo(14, -10);
+    ctx.lineTo(-18, -11);
+    ctx.lineTo(-24, -4);
+    ctx.lineTo(-22, 8);
+    ctx.lineTo(16, 8);
     ctx.closePath();
     ctx.fill();
 
-    ctx.fillStyle = "#991b1b";
-    ctx.fillRect(-20, -1, 52, 3.5);
+    ctx.fillStyle = "#ea580c";
+    ctx.fillRect(-20, 0, 48, 3.5);
 
     ctx.fillStyle = "#0f172a";
     ctx.beginPath();
-    ctx.moveTo(6, -9);
-    ctx.quadraticCurveTo(-4, -18, -16, -9);
+    ctx.moveTo(12, -8);
+    ctx.quadraticCurveTo(-2, -18, -16, -8);
     ctx.closePath();
     ctx.fill();
     ctx.strokeStyle = "#94a3b8";
     ctx.lineWidth = 1.2;
     ctx.beginPath();
-    ctx.moveTo(-4, -14);
-    ctx.lineTo(-9, -9);
-    ctx.moveTo(0, -12);
-    ctx.lineTo(-3, -9);
+    ctx.moveTo(-2, -14);
+    ctx.lineTo(-7, -8);
+    ctx.moveTo(3, -12);
+    ctx.lineTo(-1, -8);
     ctx.stroke();
 
-    ctx.fillStyle = "#991b1b";
+    ctx.fillStyle = "#1e293b";
     ctx.beginPath();
-    ctx.moveTo(41, 1);
-    ctx.lineTo(33, -5);
-    ctx.lineTo(33, 7);
+    ctx.moveTo(48, 1);
+    ctx.lineTo(36, -3);
+    ctx.lineTo(36, 5);
     ctx.closePath();
     ctx.fill();
-
-    ctx.strokeStyle = "#1e293b";
-    ctx.lineWidth = 2.5;
-    ctx.beginPath();
-    ctx.moveTo(37, 0);
-    ctx.lineTo(42, -13);
-    ctx.moveTo(37, 2);
-    ctx.lineTo(30, 12);
-    ctx.stroke();
-
-    ctx.fillStyle = "#0f172a";
-    ctx.fillRect(-23, -8, 6, 17);
     ctx.restore();
 
     for (const s of state.smoke) {
@@ -1801,6 +2946,9 @@
     ctx.globalAlpha = 1;
   }
 
+  // =========================================================================
+  // PESAWAT LATIH DOGFIGHT (TANDEM TWO-SEAT FIGHTER TRAINER JET)
+  // =========================================================================
   function drawAircraft(env) {
     for (const t of state.trails) {
       ctx.fillStyle = `rgba(255, 255, 255, ${t.alpha})`;
@@ -1814,157 +2962,299 @@
       return;
     }
 
+    const lowLightFactor = Math.max(env.lowLight, env.dusk * 0.85, env.dawn * 0.75);
+    const twilightRim = Math.max(env.dusk, env.dawn * 0.9);
+
     ctx.save();
     ctx.translate(state.x, state.y);
     ctx.rotate(state.pitch);
 
-    // Forward Landing Headlight Cone at Night / Dusk when Engine or Gear is active
-    if (env.night > 0.3 && (state.engine || state.gearDown)) {
-      const beamAlpha = Math.min(0.32, (env.night - 0.3) * 0.45);
-      const beamGrad = ctx.createLinearGradient(44, 4, 280, 26);
+    // Forward Landing Spotlight Cone at Dusk / Night / Pre-Dawn / Rain
+    if (lowLightFactor > 0.22 && (state.engine || state.gearDown)) {
+      const beamAlpha = Math.min(0.38, (lowLightFactor - 0.18) * 0.50);
+      const beamGrad = ctx.createLinearGradient(48, 4, 300, 26);
       beamGrad.addColorStop(0, `rgba(254, 249, 195, ${beamAlpha.toFixed(3)})`);
       beamGrad.addColorStop(1, "rgba(254, 249, 195, 0)");
       ctx.fillStyle = beamGrad;
       ctx.beginPath();
-      ctx.moveTo(44, 2);
-      ctx.lineTo(280, -24);
-      ctx.lineTo(280, 62);
-      ctx.lineTo(44, 8);
+      ctx.moveTo(48, 2);
+      ctx.lineTo(300, -22);
+      ctx.lineTo(300, 64);
+      ctx.lineTo(48, 8);
       ctx.closePath();
       ctx.fill();
     }
 
-    // Animated retractable landing gear
+    // Dynamic Jet Exhaust & Afterburner Plume
+    if (state.engine && state.rpm > 0.05) {
+      const flicker = 0.88 + 0.12 * Math.sin(state.propPhase * 1.9);
+      const flameLen = (14 + state.rpm * 48) * flicker;
+      const flameHalfH = 3.2 + state.rpm * 2.6;
+
+      const outerGrad = ctx.createLinearGradient(-47, 1, -47 - flameLen, 1);
+      outerGrad.addColorStop(0, "rgba(251, 146, 60, 0.95)");
+      outerGrad.addColorStop(0.55, "rgba(239, 68, 68, 0.58)");
+      outerGrad.addColorStop(1, "rgba(239, 68, 68, 0)");
+      ctx.fillStyle = outerGrad;
+      ctx.beginPath();
+      ctx.moveTo(-47, 1 - flameHalfH);
+      ctx.quadraticCurveTo(-47 - flameLen * 0.6, 1 - flameHalfH * 0.55, -47 - flameLen, 1);
+      ctx.quadraticCurveTo(-47 - flameLen * 0.6, 1 + flameHalfH * 0.55, -47, 1 + flameHalfH);
+      ctx.closePath();
+      ctx.fill();
+
+      const innerLen = flameLen * 0.55;
+      const innerGrad = ctx.createLinearGradient(-47, 1, -47 - innerLen, 1);
+      innerGrad.addColorStop(0, "rgba(255, 255, 255, 0.98)");
+      innerGrad.addColorStop(
+        0.6,
+        state.rpm > 0.72 ? "rgba(125, 211, 252, 0.85)" : "rgba(254, 240, 138, 0.85)"
+      );
+      innerGrad.addColorStop(1, "rgba(254, 240, 138, 0)");
+      ctx.fillStyle = innerGrad;
+      ctx.beginPath();
+      ctx.moveTo(-47, 1 - flameHalfH * 0.52);
+      ctx.lineTo(-47 - innerLen, 1);
+      ctx.lineTo(-47, 1 + flameHalfH * 0.52);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // Retractable Tricycle Landing Gear (Nose + Main Gear)
     const deploy = state.gearDeploy;
     if (deploy > 0.03) {
       const gearDrop = deploy * (14 - state.gearCompression);
-      const wheelRadiusMain = 6 * Math.min(1, deploy * 1.25);
-      const wheelRadiusTail = 3.8 * Math.min(1, deploy * 1.25);
+      const wheelRadiusMain = 5.4 * Math.min(1, deploy * 1.25);
+      const wheelRadiusNose = 4.2 * Math.min(1, deploy * 1.25);
 
-      const mainAxleX = 6 + 4 * deploy;
-      const mainAxleY = 8 + gearDrop;
-      const tailAxleX = -34 - 4 * deploy;
-      const tailAxleY = 6 + gearDrop * 0.88;
+      const mainAxleX = -4 - 3 * (1 - deploy);
+      const mainAxleY = 6 + gearDrop;
+      const noseAxleX = 24 + 4 * (1 - deploy);
+      const noseAxleY = 6 + gearDrop * 0.92;
 
-      ctx.strokeStyle = "#334155";
-      ctx.lineWidth = 3;
+      ctx.strokeStyle = "#cbd5e1";
+      ctx.lineWidth = 2.6;
       ctx.beginPath();
-      ctx.moveTo(6, 8);
+      ctx.moveTo(-2, 6);
       ctx.lineTo(mainAxleX, mainAxleY);
-      ctx.moveTo(-34, 6);
-      ctx.lineTo(tailAxleX, tailAxleY);
+      ctx.moveTo(22, 6);
+      ctx.lineTo(noseAxleX, noseAxleY);
       ctx.stroke();
+
+      ctx.fillStyle = "#64748b";
+      ctx.fillRect(-7, 6, 4, 7 * deploy);
+      ctx.fillRect(21, 6, 3.5, 6 * deploy);
 
       ctx.fillStyle = "#0f172a";
       ctx.beginPath();
       ctx.arc(mainAxleX, mainAxleY, wheelRadiusMain, 0, Math.PI * 2);
-      ctx.arc(tailAxleX, tailAxleY, wheelRadiusTail, 0, Math.PI * 2);
+      ctx.arc(noseAxleX, noseAxleY, wheelRadiusNose, 0, Math.PI * 2);
       ctx.fill();
 
-      ctx.fillStyle = "#cbd5e1";
+      ctx.fillStyle = "#e2e8f0";
       ctx.beginPath();
-      ctx.arc(mainAxleX, mainAxleY, wheelRadiusMain * 0.38, 0, Math.PI * 2);
+      ctx.arc(mainAxleX, mainAxleY, wheelRadiusMain * 0.4, 0, Math.PI * 2);
+      ctx.arc(noseAxleX, noseAxleY, wheelRadiusNose * 0.4, 0, Math.PI * 2);
       ctx.fill();
     }
 
-    // Tail fin
-    ctx.fillStyle = "#dc2626";
+    // Swept Vertical Tail Fin (Stabilizer)
+    ctx.fillStyle = "#64748b";
     ctx.beginPath();
-    ctx.moveTo(-26, -2);
-    ctx.lineTo(-44, -24);
-    ctx.lineTo(-48, -24);
-    ctx.lineTo(-42, 4);
+    ctx.moveTo(-22, -4);
+    ctx.lineTo(-42, -28);
+    ctx.lineTo(-49, -28);
+    ctx.lineTo(-44, -2);
     ctx.closePath();
     ctx.fill();
 
-    // Moving elevator
+    ctx.fillStyle = "#ea580c";
+    ctx.beginPath();
+    ctx.moveTo(-33, -17);
+    ctx.lineTo(-42, -28);
+    ctx.lineTo(-49, -28);
+    ctx.lineTo(-46, -17);
+    ctx.closePath();
+    ctx.fill();
+
+    // Moving All-Moving Horizontal Tailplane (Elevator)
     ctx.save();
-    ctx.translate(-38, 1);
+    ctx.translate(-39, 1);
     ctx.rotate(-state.elevator * 0.38);
-    ctx.fillStyle = "#f8fafc";
-    ctx.fillRect(-12, -2, 14, 4);
+    ctx.fillStyle = "#475569";
+    ctx.beginPath();
+    ctx.moveTo(5, -2);
+    ctx.lineTo(-13, -1);
+    ctx.lineTo(-13, 2);
+    ctx.lineTo(5, 2.5);
+    ctx.closePath();
+    ctx.fill();
     ctx.restore();
 
-    // Fuselage
-    ctx.fillStyle = "#f8fafc";
+    // Jet Exhaust Nozzle
+    ctx.fillStyle = "#1e293b";
     ctx.beginPath();
-    ctx.moveTo(46, 0);
-    ctx.quadraticCurveTo(32, -13, 4, -13);
-    ctx.lineTo(-42, -5);
-    ctx.lineTo(-42, 5);
-    ctx.lineTo(6, 11);
-    ctx.quadraticCurveTo(34, 11, 46, 2);
+    ctx.moveTo(-42, -4);
+    ctx.lineTo(-48, -3);
+    ctx.lineTo(-48, 5);
+    ctx.lineTo(-42, 6);
     ctx.closePath();
     ctx.fill();
 
-    // Red stripe
-    ctx.fillStyle = "#dc2626";
+    // Sleek Dogfight Trainer Fuselage
+    ctx.fillStyle = "#94a3b8";
     ctx.beginPath();
-    ctx.moveTo(44, 0);
-    ctx.lineTo(-41, 0);
-    ctx.lineTo(-41, 3.5);
-    ctx.lineTo(42, 3.5);
+    ctx.moveTo(54, 1);
+    ctx.lineTo(26, -7);
+    ctx.lineTo(-16, -9);
+    ctx.lineTo(-43, -4);
+    ctx.lineTo(-43, 6);
+    ctx.lineTo(-8, 8);
+    ctx.lineTo(28, 7);
     ctx.closePath();
     ctx.fill();
 
-    // Canopy (warm cockpit instrument glow at night)
-    ctx.fillStyle = env.night > 0.45 ? "#0369a1" : "#0284c7";
+    // Lower fuselage belly shading
+    ctx.fillStyle = "#cbd5e1";
     ctx.beginPath();
-    ctx.moveTo(16, -9);
-    ctx.quadraticCurveTo(4, -20, -14, -9);
+    ctx.moveTo(54, 1);
+    ctx.lineTo(28, 7);
+    ctx.lineTo(-8, 8);
+    ctx.lineTo(-43, 6);
+    ctx.lineTo(-43, 2);
+    ctx.lineTo(30, 2);
     ctx.closePath();
     ctx.fill();
-    ctx.strokeStyle = "#e0f2fe";
-    ctx.lineWidth = 1.5;
+
+    // High-Visibility Dogfight Trainer Orange Stripes
+    ctx.fillStyle = "#ea580c";
+    ctx.beginPath();
+    ctx.moveTo(46, -1);
+    ctx.lineTo(36, -4);
+    ctx.lineTo(36, 4.5);
+    ctx.lineTo(46, 2.8);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillRect(-34, -1, 46, 2.8);
+
+    // Anti-glare dark nose panel + Pitot tube probe
+    ctx.fillStyle = "#1e293b";
+    ctx.beginPath();
+    ctx.moveTo(54, 1);
+    ctx.lineTo(45, -1.5);
+    ctx.lineTo(45, 2.2);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.strokeStyle = "#e2e8f0";
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(54, 1);
+    ctx.lineTo(63, 1);
     ctx.stroke();
 
-    // Wing
-    pathRoundRect(-8, 0, 24, 6, 3);
-    ctx.fillStyle = "#e2e8f0";
+    // Twilight Rim Highlight
+    if (twilightRim > 0.12) {
+      ctx.strokeStyle =
+        env.dawn > env.dusk
+          ? `rgba(254, 215, 170, ${(twilightRim * 0.72).toFixed(3)})`
+          : `rgba(251, 146, 60, ${(twilightRim * 0.78).toFixed(3)})`;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(52, 0.5);
+      ctx.lineTo(26, -7);
+      ctx.lineTo(-16, -9);
+      ctx.lineTo(-42, -4);
+      ctx.stroke();
+    }
+
+    // Tandem Two-Seat Bubble Canopy
+    ctx.fillStyle = lowLightFactor > 0.35 ? "#0c4a6e" : "#0284c7";
+    ctx.beginPath();
+    ctx.moveTo(25, -7);
+    ctx.quadraticCurveTo(14, -18, 2, -17.5);
+    ctx.quadraticCurveTo(-8, -17, -15, -9);
+    ctx.closePath();
     ctx.fill();
 
-    // Navigation Strobe Light (bright halo at night)
+    // Two Pilot Helmets & Visors
+    ctx.fillStyle = "#f8fafc";
+    ctx.beginPath();
+    ctx.arc(11, -11.5, 2.6, 0, Math.PI * 2);
+    ctx.arc(-1, -12.2, 2.6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "#0f172a";
+    ctx.fillRect(11.5, -12.5, 2.2, 1.6);
+    ctx.fillRect(-0.5, -13.2, 2.2, 1.6);
+
+    ctx.strokeStyle = "#475569";
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(25, -7);
+    ctx.quadraticCurveTo(14, -18, 2, -17.5);
+    ctx.quadraticCurveTo(-8, -17, -15, -9);
+    ctx.moveTo(4, -17.5);
+    ctx.lineTo(3, -8.5);
+    ctx.stroke();
+
+    ctx.strokeStyle = "rgba(224, 242, 254, 0.75)";
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.moveTo(19, -10.5);
+    ctx.quadraticCurveTo(12, -15.5, 6, -15.2);
+    ctx.stroke();
+
+    // Side Jet Engine Air Intake
+    ctx.fillStyle = "#475569";
+    ctx.beginPath();
+    ctx.moveTo(16, 1);
+    ctx.lineTo(2, 1);
+    ctx.lineTo(0, 7);
+    ctx.lineTo(14, 7);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = "#0f172a";
+    ctx.fillRect(14, 1.5, 3, 5);
+
+    // Swept Delta Main Wing + Dogfight Telemetry Pod
+    ctx.fillStyle = "#64748b";
+    ctx.beginPath();
+    ctx.moveTo(12, 1.5);
+    ctx.lineTo(-16, 2.5);
+    ctx.lineTo(-18, 6);
+    ctx.lineTo(8, 5.5);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = "#ea580c";
+    pathRoundRect(-17, 4.5, 24, 3, 1.5);
+    ctx.fill();
+
+    // Navigation Strobe Light on Wingtip
     const strobeOn = Math.floor(state.strobeTimer * 4) % 2 === 0;
-    if (strobeOn && env.night > 0.25) {
-      ctx.fillStyle = "rgba(34, 197, 94, 0.38)";
+    if (strobeOn && lowLightFactor > 0.2) {
+      ctx.fillStyle = "rgba(34, 197, 94, 0.42)";
       ctx.beginPath();
-      ctx.arc(4, 3, 9, 0, Math.PI * 2);
+      ctx.arc(6, 5.5, 9.5, 0, Math.PI * 2);
       ctx.fill();
     }
     ctx.fillStyle = strobeOn ? "#22c55e" : "#15803d";
     ctx.beginPath();
-    ctx.arc(4, 3, 2.6, 0, Math.PI * 2);
+    ctx.arc(6, 5.5, 2.4, 0, Math.PI * 2);
     ctx.fill();
 
-    // Tail Anti-Collision Red Strobe at Night
-    if (!strobeOn && env.night > 0.25) {
-      ctx.fillStyle = "rgba(239, 68, 68, 0.42)";
+    // Tail Anti-Collision Red Strobe Beacon
+    if (!strobeOn && lowLightFactor > 0.2) {
+      ctx.fillStyle = "rgba(239, 68, 68, 0.45)";
       ctx.beginPath();
-      ctx.arc(-45, -23, 8, 0, Math.PI * 2);
+      ctx.arc(-45.5, -28, 8.5, 0, Math.PI * 2);
       ctx.fill();
       ctx.fillStyle = "#ef4444";
       ctx.beginPath();
-      ctx.arc(-45, -23, 2.2, 0, Math.PI * 2);
+      ctx.arc(-45.5, -28, 2.2, 0, Math.PI * 2);
       ctx.fill();
     }
-
-    // Spinner
-    ctx.fillStyle = "#dc2626";
-    ctx.beginPath();
-    ctx.moveTo(54, 1);
-    ctx.lineTo(45, -5);
-    ctx.lineTo(45, 7);
-    ctx.closePath();
-    ctx.fill();
-
-    // Propeller
-    const propSpan = 21 * Math.abs(Math.cos(state.propPhase));
-    ctx.strokeStyle = state.rpm > 0.35 ? "rgba(226, 232, 240, 0.6)" : "#1e293b";
-    ctx.lineWidth = state.rpm > 0.35 ? 3.5 : 2.5;
-    ctx.beginPath();
-    ctx.moveTo(49, -propSpan);
-    ctx.lineTo(49, propSpan);
-    ctx.stroke();
 
     ctx.restore();
   }
@@ -1972,6 +3262,7 @@
   // Bright Translucent Glass Cockpit HUD
   function drawCockpitHud(env) {
     const hud = getHudLayout();
+    const w = env.weather;
 
     // Top-left utility buttons
     drawGlassButton(hud.menuBtn, {
@@ -1995,7 +3286,25 @@
       titleFont: "bold 11px monospace"
     });
 
-    // Live Local Time / Cycle Pill Button (Tap to cycle REAL-TIME / PAGI / SIANG / SORE / MALAM)
+    // Weather Quick-Switch Pill Button (REAL WEATHER <-> CERAH <-> HUJAN)
+    const weatherTint =
+      w.id === "hujan"
+        ? "rgba(56, 189, 248, 0.36)"
+        : w.isAuto
+        ? "rgba(74, 222, 128, 0.28)"
+        : "rgba(255, 255, 255, 0.22)";
+
+    drawGlassButton(hud.weatherBtn, {
+      title: w.shortLabel,
+      sub: w.isAuto ? "REAL WX ⟳" : "MANUAL ⟳",
+      pressed: uiPress.weather,
+      radius: 12,
+      tint: weatherTint,
+      titleFont: "bold 11px monospace",
+      subFont: "bold 9px monospace"
+    });
+
+    // Live Local Time / Cycle Pill Button
     drawGlassButton(hud.timeBtn, {
       title: `${env.timeText} ${env.phaseLabel}`,
       sub: env.mode === "auto" ? "REAL-TIME" : "PREVIEW",
@@ -2006,6 +3315,8 @@
           ? "rgba(249, 115, 22, 0.34)"
           : env.phaseLabel === "MALAM"
           ? "rgba(30, 58, 138, 0.42)"
+          : env.phaseLabel === "SUBUH" || env.phaseLabel === "PAGI"
+          ? "rgba(251, 191, 36, 0.30)"
           : "rgba(255, 255, 255, 0.22)",
       titleFont: "bold 11px monospace",
       subFont: "bold 9px monospace"
@@ -2147,7 +3458,7 @@
       ctx.fillText("STALL WARNING — TURUNKAN HIDUNG", W * 0.5, hud.bannerY + 16);
       setTextShadow(false);
     } else if (state.statusTimer > 0 && state.statusMessage) {
-      const bw = Math.min(440, W - 36);
+      const bw = Math.min(460, W - 36);
       pathRoundRect(W * 0.5 - bw * 0.5, hud.bannerY, bw, 30, 10);
       ctx.fillStyle = "rgba(255, 255, 255, 0.22)";
       ctx.fill();
@@ -2163,7 +3474,7 @@
       ctx.fillText(state.statusMessage, W * 0.5, hud.bannerY + 15);
       setTextShadow(false);
     } else if (!state.crashed) {
-      const bw = Math.min(340, W - 40);
+      const bw = Math.min(360, W - 40);
       pathRoundRect(W * 0.5 - bw * 0.5, hud.bannerY, bw, 28, 10);
       ctx.fillStyle = "rgba(255, 255, 255, 0.2)";
       ctx.fill();
@@ -2179,7 +3490,7 @@
       const apStatus =
         distMeters <= 0
           ? `LANDASAN ${targetAp.code} (${targetAp.name})`
-          : `➔ ${targetAp.code} • SISA JARAK: ${distText}`;
+          : `➔ ${targetAp.code} • JARAK: ${distText} • ${w.label}`;
       ctx.fillText(apStatus, W * 0.5, hud.bannerY + 14);
       setTextShadow(false);
     }
@@ -2308,14 +3619,199 @@
     }
   }
 
-  function drawMenu(env) {
-    drawSkyGradient(200, env);
-    drawParallaxMountains(env);
+  function drawMenuClouds(env) {
+    const step = 360;
+    const drift = state.strobeTimer * (12 + env.weather.windStrength * 24);
+    for (let i = 0; i < 6; i++) {
+      const sample = clouds[i * 3];
+      const baseX = ((i * step - drift) % (W + step * 2) + (W + step * 2)) % (W + step * 2) - step;
+      const baseY = 95 + (i % 3) * 62;
+      drawCloud(
+        {
+          x: baseX,
+          y: baseY,
+          scale: 0.72 + (i % 3) * 0.14,
+          layer: i % 2,
+          puffs: sample.puffs
+        },
+        env
+      );
+    }
+  }
 
-    ctx.fillStyle = env.night > 0.5 ? "#082416" : "#16a34a";
-    ctx.fillRect(0, H - 86, W, 86);
-    ctx.fillStyle = env.night > 0.5 ? "#0f172a" : "#1e293b";
+  function drawBgmSettingsModal(bp) {
+    // Backdrop Dimming
+    ctx.fillStyle = "rgba(6, 14, 30, 0.56)";
+    ctx.fillRect(0, 0, W, H);
+
+    const { box, closeBtn, sliderTrack, volDownBtn, volMuteBtn, volUpBtn, doneBtn } = bp;
+    const volPct = Math.round(audio.bgmVolume * 100);
+    const isMuted = volPct === 0;
+
+    // Translucent Glass Panel Card
+    pathRoundRect(box.x, box.y, box.w, box.h, 22);
+    ctx.fillStyle = "rgba(18, 32, 58, 0.88)";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(254, 240, 138, 0.82)";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // Top Inner Gloss Sheen
+    pathRoundRect(box.x + 2, box.y + 2, box.w - 4, 44, 20);
+    ctx.fillStyle = "rgba(255, 255, 255, 0.08)";
+    ctx.fill();
+
+    // Header Title
+    setTextShadow(true);
+    ctx.fillStyle = "#fef08a";
+    ctx.font = "bold 15px monospace";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillText("♪ PENGATURAN BGM", box.x + 24, box.y + 29);
+    setTextShadow(false);
+
+    // Close Button [✕]
+    drawGlassButton(closeBtn, {
+      title: "✕",
+      pressed: uiPress.bgmClose,
+      radius: 9,
+      tint: "rgba(239, 68, 68, 0.34)",
+      border: "rgba(254, 202, 202, 0.75)",
+      titleFont: "bold 14px sans-serif"
+    });
+
+    // Live Volume Percentage & Animated Equalizer Bars
+    const centerX = box.x + box.w * 0.5;
+    setTextShadow(true);
+    ctx.fillStyle = isMuted ? "#fca5a5" : "#ffffff";
+    ctx.font = "bold 32px monospace";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(isMuted ? "MUTED (0%)" : `${volPct}%`, centerX, box.y + 72);
+    setTextShadow(false);
+
+    // 11 Mini Equalizer Bars under percentage
+    const barCount = 11;
+    const barW = 6;
+    const barGap = 5;
+    const totalEqW = barCount * barW + (barCount - 1) * barGap;
+    const eqStartX = centerX - totalEqW * 0.5;
+    const eqBaseY = box.y + 112;
+    for (let i = 0; i < barCount; i++) {
+      const wave =
+        0.35 +
+        0.65 *
+          Math.abs(Math.sin(state.strobeTimer * 5.2 + i * 0.85)) *
+          (0.45 + audio.bgmPulse * 0.55);
+      const barH = isMuted ? 3 : Math.max(4, Math.round(18 * audio.bgmVolume * wave));
+      ctx.fillStyle = isMuted
+        ? "rgba(148, 163, 184, 0.45)"
+        : i % 2 === 0
+        ? "#38bdf8"
+        : "#fef08a";
+      pathRoundRect(eqStartX + i * (barW + barGap), eqBaseY - barH, barW, barH, 3);
+      ctx.fill();
+    }
+
+    // Horizontal Volume Slider Track
+    pathRoundRect(sliderTrack.x, sliderTrack.y, sliderTrack.w, sliderTrack.h, 8);
+    ctx.fillStyle = "rgba(255, 255, 255, 0.18)";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.55)";
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+
+    // Active Filled Track
+    const fillW = sliderTrack.w * audio.bgmVolume;
+    if (fillW > 2) {
+      const fillGrad = ctx.createLinearGradient(sliderTrack.x, 0, sliderTrack.x + sliderTrack.w, 0);
+      fillGrad.addColorStop(0, "#38bdf8");
+      fillGrad.addColorStop(0.65, "#4ade80");
+      fillGrad.addColorStop(1, "#facc15");
+      pathRoundRect(sliderTrack.x, sliderTrack.y, fillW, sliderTrack.h, 8);
+      ctx.fillStyle = fillGrad;
+      ctx.fill();
+    }
+
+    // Slider Thumb Knob
+    const knobX = sliderTrack.x + fillW;
+    const knobY = sliderTrack.y + sliderTrack.h * 0.5;
+    const isDragging = bgmSliderPointerId !== null;
+    const knobR = isDragging ? 15 : 13;
+
+    ctx.fillStyle = "rgba(254, 240, 138, 0.35)";
+    ctx.beginPath();
+    ctx.arc(knobX, knobY, knobR + 5, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = "#ffffff";
+    ctx.beginPath();
+    ctx.arc(knobX, knobY, knobR, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = "#0f172a";
+    ctx.lineWidth = 2.2;
+    ctx.stroke();
+
+    ctx.fillStyle = "#0284c7";
+    ctx.beginPath();
+    ctx.arc(knobX, knobY, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Quick Adjustment Buttons (-10%, MUTE/60%, +10%)
+    drawGlassButton(volDownBtn, {
+      title: "- 10%",
+      pressed: uiPress.bgmDown,
+      radius: 10,
+      tint: "rgba(255, 255, 255, 0.16)",
+      titleFont: "bold 12px monospace"
+    });
+
+    drawGlassButton(volMuteBtn, {
+      title: isMuted ? "UNMUTE" : "MUTE",
+      pressed: uiPress.bgmMute,
+      radius: 10,
+      tint: isMuted ? "rgba(74, 222, 128, 0.30)" : "rgba(239, 68, 68, 0.28)",
+      titleFont: "bold 12px monospace"
+    });
+
+    drawGlassButton(volUpBtn, {
+      title: "+ 10%",
+      pressed: uiPress.bgmUp,
+      radius: 10,
+      tint: "rgba(255, 255, 255, 0.16)",
+      titleFont: "bold 12px monospace"
+    });
+
+    // Done / Apply Button
+    drawGlassButton(doneBtn, {
+      title: "SELESAI",
+      pressed: uiPress.bgmClose,
+      radius: 11,
+      tint: "rgba(56, 189, 248, 0.36)",
+      border: "rgba(186, 230, 253, 0.85)",
+      titleFont: "bold 13px monospace"
+    });
+  }
+
+  function drawMenu(env) {
+    const menuHorizonY = H - 86;
+    drawSkyGradient(200, env);
+    drawMenuClouds(env);
+    drawParallaxMountains(env, menuHorizonY);
+    drawCitySkyline(env, menuHorizonY);
+
+    const grassCol = env.overcast > 0
+      ? rgbStr(lerpRgb([22, 163, 74], [12, 48, 28], Math.max(env.night, env.overcast * 0.75)))
+      : env.night > 0.5
+      ? "#082416"
+      : "#16a34a";
+    ctx.fillStyle = grassCol;
+    ctx.fillRect(0, menuHorizonY, W, 86);
+    ctx.fillStyle = env.weather.wetRunway ? "#0b1220" : env.night > 0.5 ? "#0f172a" : "#1e293b";
     ctx.fillRect(0, H - 68, W, 22);
+
+    // Rain / mist preview directly in menu background
+    drawRainAndWeatherMist(env);
 
     const m = getMenuLayout();
 
@@ -2331,34 +3827,85 @@
     ctx.font = "bold 13px monospace";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillText("2D AVIATION FLIGHT SIMULATOR", W * 0.5, m.cardY + 40);
+    ctx.fillText("2D DOGFIGHT TRAINER FLIGHT SIMULATOR", W * 0.5, m.cardY + 34);
 
     ctx.fillStyle = "#ffffff";
-    ctx.font = isPortrait ? "bold 38px sans-serif" : "bold 48px sans-serif";
-    ctx.fillText("THE FLIGHT 2D", W * 0.5, m.cardY + 86);
+    ctx.font = isPortrait ? "bold 36px sans-serif" : "bold 46px sans-serif";
+    ctx.fillText("THE FLIGHT 2D", W * 0.5, m.cardY + 78);
 
     ctx.fillStyle = "rgba(255, 255, 255, 0.92)";
-    ctx.font = "14px sans-serif";
-    ctx.fillText("Jarak Antar Bandara 12.00 KM • Real-Time Day-Night Cycle", W * 0.5, m.cardY + 126);
+    ctx.font = "13px sans-serif";
+    ctx.fillText("Jarak Antar Bandara 12.00 KM • Real-Time Day-Night & Cuaca", W * 0.5, m.cardY + 114);
     setTextShadow(false);
 
     // Real-Time / Day-Night Preview Selector Pill
     const timePillLabel =
       env.mode === "auto"
-        ? `WAKTU NYATA: ${env.timeText} (${env.phaseLabel}) ⟳`
-        : `PREVIEW: ${env.phaseLabel} (${env.timeText}) ⟳`;
+        ? isPortrait
+          ? `WAKTU: ${env.timeText} (${env.phaseLabel}) ⟳`
+          : `WAKTU NYATA: ${env.timeText} (${env.phaseLabel}) ⟳`
+        : isPortrait
+        ? `WAKTU: ${env.phaseLabel} (${env.timeText}) ⟳`
+        : `PREVIEW WAKTU: ${env.phaseLabel} (${env.timeText}) ⟳`;
     drawGlassButton(m.timeBtn, {
       title: timePillLabel,
       pressed: uiPress.time,
-      radius: 12,
+      radius: 11,
       tint:
         env.phaseLabel === "SORE"
           ? "rgba(249, 115, 22, 0.36)"
           : env.phaseLabel === "MALAM"
           ? "rgba(30, 58, 138, 0.44)"
+          : env.phaseLabel === "SUBUH" || env.phaseLabel === "PAGI"
+          ? "rgba(251, 191, 36, 0.32)"
           : "rgba(255, 255, 255, 0.22)",
       titleFont: "bold 12px monospace"
     });
+
+    // BGM Settings Button in Main Menu (Opens Adjustable Volume Control)
+    const volPct = Math.round(audio.bgmVolume * 100);
+    const bgmLabel = volPct === 0 ? "♪ BGM: OFF ⚙" : `♪ BGM: ${volPct}% ⚙`;
+    drawGlassButton(m.bgmBtn, {
+      title: bgmLabel,
+      pressed: uiPress.bgm || bgmMenuOpen,
+      radius: 11,
+      tint: bgmMenuOpen
+        ? "rgba(250, 204, 21, 0.42)"
+        : volPct > 0
+        ? "rgba(56, 189, 248, 0.34)"
+        : "rgba(239, 68, 68, 0.30)",
+      border: bgmMenuOpen ? "#fef08a" : "rgba(255, 255, 255, 0.65)",
+      titleFont: "bold 12px monospace"
+    });
+
+    // Weather Selection Header & 2 Weather Pills (CERAH & HUJAN)
+    setTextShadow(true);
+    ctx.fillStyle = "#fef08a";
+    ctx.font = "bold 11px monospace";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(`PILIH CUACA: ${env.weather.label} — ${env.weather.desc}`, W * 0.5, m.weatherLabelY);
+    setTextShadow(false);
+
+    for (const wb of m.weatherBtns) {
+      const wm = WEATHER_MODES[wb.idx];
+      const isSelected = wb.idx === weatherIndex;
+      const activeTint =
+        wm.id === "auto"
+          ? "rgba(74, 222, 128, 0.38)"
+          : wm.id === "hujan"
+          ? "rgba(56, 189, 248, 0.44)"
+          : "rgba(250, 204, 21, 0.36)";
+
+      drawGlassButton(wb, {
+        title: isPortrait && wm.id === "auto" ? "REAL WX" : wm.label,
+        pressed: uiPress.weatherIdx === wb.idx,
+        radius: 11,
+        tint: isSelected ? activeTint : "rgba(255, 255, 255, 0.14)",
+        border: isSelected ? "#fef08a" : "rgba(255, 255, 255, 0.42)",
+        titleFont: isPortrait ? "bold 11px monospace" : "bold 12px monospace"
+      });
+    }
 
     // Mode 1: Time Flight
     drawGlassButton(m.btnTime, {
@@ -2386,17 +3933,26 @@
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     ctx.fillText(
-      isPortrait ? "[ENGINE] → [THR+] → [NOSE UP] → [GEAR]" : "KONTROL: [ENGINE] → [THR+] → [NOSE UP] → [GEAR] • [BRAKE/REV] MUNDUR",
+      isPortrait ? "[ENGINE] → [THR+] → [NOSE UP] → [GEAR]" : "KONTROL: [ENGINE] → [THR+] → [NOSE UP] → [GEAR] • [C] CUACA • [T] WAKTU",
       W * 0.5,
-      m.cardY + m.cardH - 50
+      m.cardY + m.cardH - 44
     );
-    ctx.fillText("BY GAMER ID 62 • AERO EDITION", W * 0.5, m.cardY + m.cardH - 26);
+    ctx.fillText("BY GAMER ID 62 • AERO EDITION", W * 0.5, m.cardY + m.cardH - 22);
     setTextShadow(false);
+
+    // Draw BGM Settings Popover when opened
+    if (bgmMenuOpen) {
+      drawBgmSettingsModal(m.bgmPanel);
+    }
   }
 
   function drawScore(env) {
+    const scoreHorizonY = H * 0.82;
     drawSkyGradient(600, env);
-    drawParallaxMountains(env);
+    drawMenuClouds(env);
+    drawParallaxMountains(env, scoreHorizonY);
+    drawCitySkyline(env, scoreHorizonY);
+    drawRainAndWeatherMist(env);
 
     const s = getScoreLayout();
 
@@ -2412,7 +3968,7 @@
     ctx.font = "bold 14px monospace";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillText("MISSION ACCOMPLISHED • ADI SOEMARMO INTL (12.00 KM)", W * 0.5, s.cardY + 46);
+    ctx.fillText(`MISSION ACCOMPLISHED • SOC (12.00 KM) • ${env.weather.label}`, W * 0.5, s.cardY + 46);
 
     ctx.fillStyle = "#ffffff";
     ctx.font = isPortrait ? "bold 32px sans-serif" : "bold 38px sans-serif";
@@ -2472,6 +4028,7 @@
 
     drawSkyGradient(state.altitudeFt, env);
     drawParallaxMountains(env);
+    drawCitySkyline(env);
 
     ctx.save();
     const shakeX = state.shake > 0 ? (Math.random() - 0.5) * state.shake : 0;
@@ -2495,6 +4052,9 @@
 
     ctx.restore();
 
+    // Foreground Rain & Mist Overlay (Velocity-Synced)
+    drawRainAndWeatherMist(env);
+
     drawCockpitHud(env);
   }
 
@@ -2504,9 +4064,13 @@
     lastTs = now;
 
     state.strobeTimer += dt;
+    updateBgmScheduler(dt);
+
     if (scene === "timeflight" || scene === "freeflight") {
       updateFlight(dt);
     }
+    updateWeatherEffects(dt);
+
     render();
     requestAnimationFrame(loop);
   }
