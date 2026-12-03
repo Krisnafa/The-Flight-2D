@@ -987,8 +987,8 @@
     slots: ["1", "2", "3", "4"],
     timeoutMs: 15000,         // 15 detik tanpa update = dianggap DC / keluar
     lobbySyncMs: 450,         // Interval kirim data saat di lobby (ms)
-    flightSyncMs: 60,         // Interval kirim data saat terbang aktif (ms)
-    fallbackPollMs: 140,      // Cadangan jika SSE terputus di jaringan seluler
+    flightSyncMs: 85,         // Interval kirim data saat terbang aktif (ms)
+    fallbackPollMs: 180,      // Cadangan jika SSE terputus di jaringan seluler
     sseSilenceTimeoutMs: 2800 // Watchdog reconnect jika SSE diam > 2.8 detik
   };
 
@@ -1107,6 +1107,9 @@
       const currentSlotData = await verifyRes.json();
       if (!currentSlotData || currentSlotData.id !== playerProfile.id) {
         return false;
+      }
+      if (typeof currentSlotData.lastSeen === "number") {
+        this.serverOffset = currentSlotData.lastSeen - Date.now();
       }
 
       this.roomId = roomId;
@@ -1328,14 +1331,32 @@
             const parsed = JSON.parse(event.data);
             if (!parsed) return;
             const { path, data } = parsed;
+            const isPatch = event.type === "patch";
 
             if (path === "/") {
-              cache = data || {};
+              if (isPatch && data && typeof data === "object") {
+                for (const [k, v] of Object.entries(data)) {
+                  if (v === null) {
+                    delete cache[k];
+                  } else if (typeof v === "object" && !Array.isArray(v)) {
+                    cache[k] = Object.assign({}, cache[k] || {}, v);
+                  } else {
+                    cache[k] = v;
+                  }
+                }
+              } else {
+                cache = (data && typeof data === "object") ? data : {};
+              }
             } else {
               const parts = path.split("/").filter(Boolean);
               if (parts.length === 1) {
-                if (data === null) delete cache[parts[0]];
-                else cache[parts[0]] = data;
+                if (data === null) {
+                  delete cache[parts[0]];
+                } else if (isPatch && typeof data === "object" && !Array.isArray(data)) {
+                  cache[parts[0]] = Object.assign({}, cache[parts[0]] || {}, data);
+                } else {
+                  cache[parts[0]] = data;
+                }
               } else if (parts.length === 2) {
                 if (!cache[parts[0]]) cache[parts[0]] = {};
                 if (data === null) delete cache[parts[0]][parts[1]];
