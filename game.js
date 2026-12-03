@@ -179,7 +179,7 @@
 
       if (rw.isRaining !== realWeatherWasRaining) {
         realWeatherWasRaining = rw.isRaining;
-        if (scene === "timeflight" || scene === "freeflight") {
+        if (scene === "timeflight" || scene === "freeflight" || scene === "race1v1") {
           showStatus(
             rw.isRaining
               ? "REAL WEATHER: HUJAN TURUN SELAMA 30 DETIK — WASPADA LANDASAN BASAH!"
@@ -205,7 +205,7 @@
     if (w.rainCount <= 0) return;
 
     // Aircraft apparent velocity in screen-logical coordinates
-    const activeFlight = (scene === "timeflight" || scene === "freeflight") && !state.crashed;
+    const activeFlight = (scene === "timeflight" || scene === "freeflight" || scene === "race1v1") && !state.crashed;
     const airVx = activeFlight ? state.vx * state.camZoom : 0;
     const airVy = activeFlight ? state.vy * state.camZoom : 0;
 
@@ -952,6 +952,343 @@
     fetchLeaderboard(true);
   }
 
+  function getPilotRankById(id, name) {
+    const idx = leaderboardState.entries.findIndex((item) => {
+      if (id && item.id === id) return true;
+      if (name && item.name === sanitizeCallsign(name)) return true;
+      return false;
+    });
+    return idx >= 0 && idx < 10 ? idx + 1 : null;
+  }
+
+  function getRankStyle(rank) {
+    if (rank === 1) {
+      return { tag: "#1", color: "#facc15", badgeBg: "rgba(250, 204, 21, 0.28)" };
+    }
+    if (rank === 2) {
+      return { tag: "#2", color: "#e2e8f0", badgeBg: "rgba(226, 232, 240, 0.25)" };
+    }
+    if (rank === 3) {
+      return { tag: "#3", color: "#fb923c", badgeBg: "rgba(251, 146, 60, 0.28)" };
+    }
+    if (rank && rank <= 10) {
+      return { tag: `#${rank}`, color: "#7dd3fc", badgeBg: "rgba(125, 211, 252, 0.24)" };
+    }
+    return { tag: null, color: "#ffffff", badgeBg: null };
+  }
+
+  // =========================================================================
+  // ONLINE 1V1 RACE ROOM STATE & SYNC (Firebase Realtime Database)
+  // =========================================================================
+  const race1v1 = {
+    modalOpen: false,
+    active: false,
+    roomCode: "",
+    isHost: false,
+    status: "idle", // "idle" | "creating" | "joining" | "lobby" | "racing" | "finished"
+    error: "",
+    infoText: "",
+    countdownStart: 0,
+    lastSyncAt: 0,
+    syncBusy: false,
+    rival: null, // { id, name, rank, x, y, targetX, targetY, pitch, targetPitch, rpm, gearDeploy, crashed, finished, finishTime, updatedAt }
+    winnerText: ""
+  };
+
+  function generateRoomCode() {
+    const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let code = "";
+    for (let i = 0; i < 6; i++) {
+      code += chars[Math.floor(Math.random() * chars.length)];
+    }
+    return code;
+  }
+
+  function sanitizeRoomCode(raw) {
+    return String(raw || "")
+      .replace(/[^a-zA-Z0-9]/g, "")
+      .toUpperCase()
+      .slice(0, 8);
+  }
+
+  function leave1v1Room(clearModal = true) {
+    race1v1.active = false;
+    race1v1.roomCode = "";
+    race1v1.isHost = false;
+    race1v1.status = "idle";
+    race1v1.error = "";
+    race1v1.infoText = "";
+    race1v1.rival = null;
+    race1v1.winnerText = "";
+    if (clearModal) {
+      race1v1.modalOpen = false;
+    }
+  }
+
+  async function create1v1Room() {
+    if (race1v1.status === "creating" || race1v1.status === "joining") return;
+    race1v1.status = "creating";
+    race1v1.error = "";
+    race1v1.infoText = "Membuat room 1v1...";
+    await fetchLeaderboard(false);
+
+    const code = generateRoomCode();
+    const myRank = getPilotRankById(pilotDeviceId, pilotCallsign);
+    const now = Date.now();
+    const roomPayload = {
+      createdAt: now,
+      weatherIndex,
+      timeModeIndex,
+      startedAt: 0,
+      players: {
+        [pilotDeviceId]: {
+          name: pilotCallsign,
+          rank: myRank,
+          ready: true,
+          x: 0,
+          y: -24,
+          pitch: -0.02,
+          rpm: 0,
+          gearDeploy: 1,
+          crashed: false,
+          finished: false,
+          finishTime: 0,
+          updatedAt: now
+        }
+      }
+    };
+
+    try {
+      const url = `${FIREBASE_DB_URL}/rooms/${encodeURIComponent(code)}.json`;
+      const res = await fetch(url, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(roomPayload)
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+      race1v1.active = true;
+      race1v1.roomCode = code;
+      race1v1.isHost = true;
+      race1v1.status = "lobby";
+      race1v1.rival = null;
+      race1v1.infoText = "Bagikan kode ke teman & tunggu lawan masuk...";
+    } catch (err) {
+      race1v1.status = "idle";
+      race1v1.error = `Gagal buat room (${err && err.message ? err.message : "Error"})`;
+    }
+  }
+
+  async function join1v1RoomPrompt() {
+    if (race1v1.status === "creating" || race1v1.status === "joining") return;
+    let rawCode = null;
+    try {
+      rawCode = window.prompt("Masukkan Kode Room 1v1 Teman (contoh: SOC84K):", "");
+    } catch (_) {}
+    if (rawCode === null) return;
+
+    const code = sanitizeRoomCode(rawCode);
+    if (code.length < 4) {
+      race1v1.error = "Kode room minimal 4 karakter!";
+      return;
+    }
+
+    race1v1.status = "joining";
+    race1v1.error = "";
+    race1v1.infoText = `Mencari room ${code}...`;
+    await fetchLeaderboard(false);
+
+    try {
+      const roomUrl = `${FIREBASE_DB_URL}/rooms/${encodeURIComponent(code)}.json`;
+      const res = await fetch(roomUrl, { cache: "no-store" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const roomData = await res.json();
+
+      if (!roomData || typeof roomData !== "object" || !roomData.players) {
+        race1v1.status = "idle";
+        race1v1.error = `Room ${code} tidak ditemukan!`;
+        return;
+      }
+
+      const playerIds = Object.keys(roomData.players);
+      const otherIds = playerIds.filter((pid) => pid !== pilotDeviceId);
+      if (otherIds.length >= 2) {
+        race1v1.status = "idle";
+        race1v1.error = `Room ${code} sudah penuh (2/2 pemain)!`;
+        return;
+      }
+
+      if (typeof roomData.weatherIndex === "number") {
+        setWeatherIndex(roomData.weatherIndex);
+      }
+      if (typeof roomData.timeModeIndex === "number") {
+        timeModeIndex = ((roomData.timeModeIndex % TIME_MODES.length) + TIME_MODES.length) % TIME_MODES.length;
+      }
+
+      const myRank = getPilotRankById(pilotDeviceId, pilotCallsign);
+      const now = Date.now();
+      const playerUrl = `${FIREBASE_DB_URL}/rooms/${encodeURIComponent(code)}/players/${encodeURIComponent(pilotDeviceId)}.json`;
+      const putRes = await fetch(playerUrl, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: pilotCallsign,
+          rank: myRank,
+          ready: true,
+          x: 0,
+          y: -24,
+          pitch: -0.02,
+          rpm: 0,
+          gearDeploy: 1,
+          crashed: false,
+          finished: false,
+          finishTime: 0,
+          updatedAt: now
+        })
+      });
+      if (!putRes.ok) throw new Error(`HTTP ${putRes.status}`);
+
+      race1v1.active = true;
+      race1v1.roomCode = code;
+      race1v1.isHost = false;
+      race1v1.status = "lobby";
+      race1v1.infoText = "Berhasil masuk room! Menunggu host mulai...";
+    } catch (err) {
+      race1v1.status = "idle";
+      race1v1.error = `Gagal gabung room (${err && err.message ? err.message : "Error"})`;
+    }
+  }
+
+  async function hostStart1v1Race() {
+    if (!race1v1.active || !race1v1.isHost || !race1v1.roomCode) return;
+    try {
+      const url = `${FIREBASE_DB_URL}/rooms/${encodeURIComponent(race1v1.roomCode)}.json`;
+      await fetch(url, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          startedAt: Date.now(),
+          weatherIndex,
+          timeModeIndex
+        })
+      });
+    } catch (_) {}
+  }
+
+  async function sync1v1RoomStep() {
+    if (!race1v1.active || !race1v1.roomCode || race1v1.syncBusy) return;
+    race1v1.syncBusy = true;
+
+    try {
+      const codeEnc = encodeURIComponent(race1v1.roomCode);
+      const now = Date.now();
+      const myRank = getPilotRankById(pilotDeviceId, pilotCallsign);
+
+      // Push own telemetry during lobby / racing
+      const myPayload = {
+        name: pilotCallsign,
+        rank: myRank,
+        ready: true,
+        x: Math.round(state.x * 10) / 10,
+        y: Math.round(state.y * 10) / 10,
+        pitch: Math.round(state.pitch * 1000) / 1000,
+        rpm: Math.round(state.rpm * 100) / 100,
+        gearDeploy: Math.round(state.gearDeploy * 100) / 100,
+        crashed: Boolean(state.crashed),
+        finished: Boolean(state.landedSuccess),
+        finishTime: state.finalTime || 0,
+        updatedAt: now
+      };
+
+      const myUrl = `${FIREBASE_DB_URL}/rooms/${codeEnc}/players/${encodeURIComponent(pilotDeviceId)}.json`;
+      await fetch(myUrl, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(myPayload)
+      });
+
+      // Read full room snapshot
+      const roomUrl = `${FIREBASE_DB_URL}/rooms/${codeEnc}.json`;
+      const res = await fetch(roomUrl, { cache: "no-store" });
+      if (!res.ok) return;
+      const roomData = await res.json();
+      if (!roomData || typeof roomData !== "object") return;
+
+      // Sync rival player
+      const players = roomData.players || {};
+      const rivalId = Object.keys(players).find((pid) => pid !== pilotDeviceId);
+      if (rivalId && players[rivalId]) {
+        const rp = players[rivalId];
+        const rName = sanitizeCallsign(rp.name || "RIVAL");
+        const rRank = typeof rp.rank === "number" ? rp.rank : getPilotRankById(rivalId, rName);
+        if (!race1v1.rival || race1v1.rival.id !== rivalId) {
+          race1v1.rival = {
+            id: rivalId,
+            name: rName,
+            rank: rRank,
+            x: Number(rp.x) || 0,
+            y: Number(rp.y) || -24,
+            targetX: Number(rp.x) || 0,
+            targetY: Number(rp.y) || -24,
+            pitch: Number(rp.pitch) || -0.02,
+            targetPitch: Number(rp.pitch) || -0.02,
+            rpm: Number(rp.rpm) || 0,
+            gearDeploy: rp.gearDeploy !== undefined ? Number(rp.gearDeploy) : 1,
+            crashed: Boolean(rp.crashed),
+            finished: Boolean(rp.finished),
+            finishTime: Number(rp.finishTime) || 0,
+            updatedAt: Number(rp.updatedAt) || now
+          };
+        } else {
+          race1v1.rival.name = rName;
+          race1v1.rival.rank = rRank;
+          race1v1.rival.targetX = Number(rp.x) || 0;
+          race1v1.rival.targetY = Number(rp.y) || -24;
+          race1v1.rival.targetPitch = Number(rp.pitch) || -0.02;
+          race1v1.rival.rpm = Number(rp.rpm) || 0;
+          race1v1.rival.gearDeploy = rp.gearDeploy !== undefined ? Number(rp.gearDeploy) : 1;
+          race1v1.rival.crashed = Boolean(rp.crashed);
+          race1v1.rival.finished = Boolean(rp.finished);
+          race1v1.rival.finishTime = Number(rp.finishTime) || 0;
+          race1v1.rival.updatedAt = Number(rp.updatedAt) || now;
+        }
+      } else {
+        race1v1.rival = null;
+      }
+
+      // Check if host triggered race start
+      const startedAt = Number(roomData.startedAt || 0);
+      if (startedAt > 0 && race1v1.status === "lobby") {
+        if (typeof roomData.weatherIndex === "number" && roomData.weatherIndex !== weatherIndex) {
+          setWeatherIndex(roomData.weatherIndex);
+        }
+        if (typeof roomData.timeModeIndex === "number") {
+          timeModeIndex = ((roomData.timeModeIndex % TIME_MODES.length) + TIME_MODES.length) % TIME_MODES.length;
+        }
+        race1v1.countdownStart = startedAt;
+        race1v1.status = "racing";
+        race1v1.modalOpen = false;
+        resetFlight("race1v1");
+        showStatus(`1V1 RACE ROOM ${race1v1.roomCode} — SIAP LEPAS LANDAS!`, 3.5);
+      }
+
+      // Evaluate 1v1 outcome if racing
+      if (race1v1.status === "racing" && race1v1.rival && !race1v1.winnerText) {
+        if (race1v1.rival.finished && !state.landedSuccess) {
+          race1v1.winnerText = `KALAH! ${race1v1.rival.name} FINISH DULUAN (${race1v1.rival.finishTime}s)`;
+          showStatus(race1v1.winnerText, 5.0);
+        } else if (race1v1.rival.crashed && !state.crashed && !state.landedSuccess) {
+          race1v1.winnerText = `${race1v1.rival.name} CRASH! TERUSKAN MENDARAT DI SOC!`;
+          showStatus(race1v1.winnerText, 4.0);
+        }
+      }
+    } catch (_) {
+      // Tolerate transient mobile network hiccups
+    } finally {
+      race1v1.syncBusy = false;
+    }
+  }
+
   // =========================================================================
   // WORLD SCALE & LONG-RANGE AIRPORT SPACING
   // 12.00 KM (12,000 M) between airports = ~90 seconds (1.5 mins) at 100% throttle
@@ -1016,7 +1353,7 @@
   }
 
   function getActiveTargetAirport() {
-    if (scene === "timeflight") {
+    if (scene === "timeflight" || scene === "race1v1") {
       return DESTINATION_AIRPORT;
     }
     const currentAp = getRunwayAt(state.x);
@@ -1416,7 +1753,20 @@
         idx
       }));
 
-      const btnH = 94;
+      const rPopW = Math.min(cardW - 24, 480);
+      const rPopH = 380;
+      const rPopX = W * 0.5 - rPopW * 0.5;
+      const rPopY = H * 0.5 - rPopH * 0.5;
+      const rHalfW = (rPopW - 52) * 0.5;
+      const racePanel = {
+        box: { x: rPopX, y: rPopY, w: rPopW, h: rPopH },
+        closeBtn: { x: rPopX + rPopW - 44, y: rPopY + 14, w: 30, h: 30 },
+        createBtn: { x: rPopX + 20, y: rPopY + rPopH - 102, w: rHalfW, h: 42 },
+        joinBtn: { x: rPopX + 20 + rHalfW + 12, y: rPopY + rPopH - 102, w: rHalfW, h: 42 },
+        startBtn: { x: rPopX + 20, y: rPopY + rPopH - 52, w: rPopW - 40, h: 40 }
+      };
+
+      const btnH = 74;
       return {
         cardX,
         cardY,
@@ -1427,12 +1777,27 @@
         lbBtn: { x: cardX + 22 + timeW + bgmW + topGap * 2, y: cardY + 144, w: lbW, h: 38 },
         bgmPanel,
         lbPanel,
+        racePanel,
         weatherLabelY: cardY + 198,
         weatherBtns,
-        btnTime: { x: cardX + 22, y: cardY + 266, w: innerW, h: btnH },
-        btnFree: { x: cardX + 22, y: cardY + 372, w: innerW, h: btnH }
+        btnTime: { x: cardX + 22, y: cardY + 262, w: innerW, h: btnH },
+        btnFree: { x: cardX + 22, y: cardY + 344, w: innerW, h: btnH },
+        btn1v1: { x: cardX + 22, y: cardY + 426, w: innerW, h: 56 }
       };
     }
+
+    const rPopW = Math.min(cardW - 24, 500);
+    const rPopH = 360;
+    const rPopX = W * 0.5 - rPopW * 0.5;
+    const rPopY = H * 0.5 - rPopH * 0.5;
+    const rHalfW = (rPopW - 52) * 0.5;
+    const racePanel = {
+      box: { x: rPopX, y: rPopY, w: rPopW, h: rPopH },
+      closeBtn: { x: rPopX + rPopW - 44, y: rPopY + 14, w: 30, h: 30 },
+      createBtn: { x: rPopX + 20, y: rPopY + rPopH - 102, w: rHalfW, h: 42 },
+      joinBtn: { x: rPopX + 20 + rHalfW + 12, y: rPopY + rPopH - 102, w: rHalfW, h: 42 },
+      startBtn: { x: rPopX + 20, y: rPopY + rPopH - 52, w: rPopW - 40, h: 40 }
+    };
 
     const innerW = cardW - 48;
     const topGap = 10;
@@ -1450,9 +1815,9 @@
       idx
     }));
 
-    const gap = 22;
+    const gap = 18;
     const btnW = (innerW - gap) * 0.5;
-    const btnH = 112;
+    const btnH = 84;
     return {
       cardX,
       cardY,
@@ -1463,10 +1828,12 @@
       lbBtn: { x: cardX + 24 + timeW + bgmW + topGap * 2, y: cardY + 138, w: lbW, h: 38 },
       bgmPanel,
       lbPanel,
+      racePanel,
       weatherLabelY: cardY + 190,
       weatherBtns,
-      btnTime: { x: cardX + 24, y: cardY + 258, w: btnW, h: btnH },
-      btnFree: { x: cardX + 24 + btnW + gap, y: cardY + 258, w: btnW, h: btnH }
+      btnTime: { x: cardX + 24, y: cardY + 254, w: btnW, h: btnH },
+      btnFree: { x: cardX + 24 + btnW + gap, y: cardY + 254, w: btnW, h: btnH },
+      btn1v1: { x: cardX + 24, y: cardY + 348, w: innerW, h: 52 }
     };
   }
 
@@ -1541,7 +1908,7 @@
   }
 
   function syncTouchButtons() {
-    if (scene !== "timeflight" && scene !== "freeflight") return;
+    if (scene !== "timeflight" && scene !== "freeflight" && scene !== "race1v1") return;
     const hud = getHudLayout();
     let tUp = false;
     let tDown = false;
@@ -1672,6 +2039,34 @@
           return;
         }
       }
+      if (race1v1.modalOpen) {
+        const rp = m.racePanel;
+        if (pointInRect(pt.x, pt.y, rp.closeBtn) || !pointInRect(pt.x, pt.y, rp.box)) {
+          race1v1.modalOpen = false;
+          return;
+        }
+        if (pointInRect(pt.x, pt.y, rp.createBtn)) {
+          create1v1Room();
+          return;
+        }
+        if (pointInRect(pt.x, pt.y, rp.joinBtn)) {
+          join1v1RoomPrompt();
+          return;
+        }
+        if (race1v1.active && race1v1.isHost && pointInRect(pt.x, pt.y, rp.startBtn)) {
+          hostStart1v1Race();
+          return;
+        }
+        return;
+      }
+
+      if (pointInRect(pt.x, pt.y, m.btn1v1)) {
+        race1v1.modalOpen = true;
+        race1v1.error = "";
+        fetchLeaderboard(false);
+        return;
+      }
+
       if (pointInRect(pt.x, pt.y, m.btnTime)) {
         uiPress.menuTime = true;
         resetFlight("timeflight");
@@ -1686,20 +2081,28 @@
       const s = getScoreLayout();
       if (pointInRect(pt.x, pt.y, s.againBtn)) {
         uiPress.scoreAgain = true;
-        resetFlight("timeflight");
+        if (race1v1.active) {
+          leave1v1Room(false);
+          race1v1.modalOpen = true;
+          scene = "menu";
+        } else {
+          resetFlight("timeflight");
+        }
       } else if (pointInRect(pt.x, pt.y, s.menuBtn)) {
         uiPress.scoreMenu = true;
+        leave1v1Room(true);
         scene = "menu";
       }
       return;
     }
 
-    if (scene === "timeflight" || scene === "freeflight") {
+    if (scene === "timeflight" || scene === "freeflight" || scene === "race1v1") {
       const hud = getHudLayout();
 
       if (pointInRect(pt.x, pt.y, hud.menuBtn)) {
         uiPress.menu = true;
         updateAudio(false, 0);
+        if (scene === "race1v1") leave1v1Room(true);
         scene = "menu";
         return;
       }
@@ -1871,7 +2274,7 @@
         }
       }
 
-      if (scene === "timeflight" || scene === "freeflight") {
+      if (scene === "timeflight" || scene === "freeflight" || scene === "race1v1") {
         if ((state.crashed || state.landedSuccess) && (e.code === "Enter" || e.code === "Space")) {
           resetFlight(scene);
           return;
@@ -2086,7 +2489,7 @@
       return;
     }
 
-    if (scene === "timeflight" && !state.landedSuccess) {
+    if ((scene === "timeflight" || scene === "race1v1") && !state.landedSuccess) {
       state.elapsedTime += dt;
     }
 
@@ -2246,7 +2649,7 @@
       state.trails.push({ x: tailX, y: tailY, alpha: 0.45 });
     }
 
-    if (scene === "timeflight") {
+    if (scene === "timeflight" || scene === "race1v1") {
       for (const ring of skyRings) {
         if (!ring.passed && Math.hypot(state.x - ring.x, state.y - ring.y) <= ring.r + 22) {
           ring.passed = true;
@@ -2304,7 +2707,7 @@
     }
 
     if (
-      scene === "timeflight" &&
+      (scene === "timeflight" || scene === "race1v1") &&
       state.onGround &&
       !state.landedSuccess &&
       state.x >= DESTINATION_AIRPORT.startX &&
@@ -2327,6 +2730,14 @@
         activeWx.id === "hujan" ? "HUJAN" : "CERAH",
         state.landingRating || "SMOOTH LANDING"
       );
+      if (scene === "race1v1" && race1v1.active) {
+        if (race1v1.rival && race1v1.rival.finished && race1v1.rival.finishTime > 0 && race1v1.rival.finishTime < state.finalTime) {
+          race1v1.winnerText = `RUNNER-UP • ${race1v1.rival.name} MENANG (${race1v1.rival.finishTime}s)`;
+        } else {
+          race1v1.winnerText = `🏆 MENANG 1V1! (${state.finalTime}s)`;
+        }
+        sync1v1RoomStep();
+      }
       scene = "score";
       return;
     }
@@ -3577,6 +3988,97 @@
     }
 
     ctx.restore();
+
+    // Draw pilot name & leaderboard rank badge in 1v1 mode
+    if (scene === "race1v1") {
+      const myRank = getPilotRankById(pilotDeviceId, pilotCallsign);
+      drawPilotNameplate(state.x, state.y - 36, pilotCallsign, myRank, "");
+    }
+  }
+
+  function drawPilotNameplate(wx, wy, name, rank, subDistText) {
+    const style = getRankStyle(rank);
+    const labelText = style.tag ? `${style.tag} ${name}` : name;
+
+    ctx.save();
+    ctx.font = "bold 11px monospace";
+    const textW = ctx.measureText(labelText).width;
+    const pillW = textW + 16;
+    const pillH = subDistText ? 30 : 20;
+    const px = wx - pillW * 0.5;
+    const py = wy - pillH;
+
+    pathRoundRect(px, py, pillW, pillH, 7);
+    ctx.fillStyle = style.badgeBg || "rgba(15, 23, 42, 0.68)";
+    ctx.fill();
+    ctx.strokeStyle = style.color;
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+
+    setTextShadow(true);
+    ctx.fillStyle = style.color;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(labelText, wx, subDistText ? py + 10 : py + pillH * 0.5);
+
+    if (subDistText) {
+      ctx.fillStyle = "#e2e8f0";
+      ctx.font = "bold 9px monospace";
+      ctx.fillText(subDistText, wx, py + 22);
+    }
+    setTextShadow(false);
+    ctx.restore();
+  }
+
+  function drawRivalAircraft(env) {
+    if (scene !== "race1v1" || !race1v1.active || !race1v1.rival) return;
+    const rv = race1v1.rival;
+
+    // Temporarily swap aircraft state coordinates to reuse identical dogfight trainer livery
+    const savedX = state.x;
+    const savedY = state.y;
+    const savedPitch = state.pitch;
+    const savedRpm = state.rpm;
+    const savedEngine = state.engine;
+    const savedGearDeploy = state.gearDeploy;
+    const savedCrashed = state.crashed;
+
+    state.x = rv.x;
+    state.y = rv.y;
+    state.pitch = rv.pitch;
+    state.rpm = rv.rpm;
+    state.engine = rv.rpm > 0.04;
+    state.gearDeploy = rv.gearDeploy;
+    state.crashed = false;
+
+    const savedTrails = state.trails;
+    state.trails = [];
+    const prevScene = scene;
+    scene = "timeflight";
+    drawAircraft(env);
+    scene = prevScene;
+    state.trails = savedTrails;
+
+    // Restore own state
+    state.x = savedX;
+    state.y = savedY;
+    state.pitch = savedPitch;
+    state.rpm = savedRpm;
+    state.engine = savedEngine;
+    state.gearDeploy = savedGearDeploy;
+    state.crashed = savedCrashed;
+
+    // Relative distance indicator in meters
+    const deltaMeters = Math.round((rv.x - state.x) / PIXELS_PER_METER);
+    const distTag = rv.crashed
+      ? "CRASHED"
+      : rv.finished
+      ? `FINISH ${rv.finishTime}s`
+      : deltaMeters >= 0
+      ? `+${deltaMeters}M DEPAN`
+      : `${deltaMeters}M BELAKANG`;
+
+    drawPilotNameplate(rv.x, rv.y - 36, rv.name, rv.rank, distTag);
   }
 
   // Bright Translucent Glass Cockpit HUD
@@ -4261,6 +4763,18 @@
       subFont: "13px sans-serif"
     });
 
+    // Mode 3: Online 1v1 Race
+    drawGlassButton(m.btn1v1, {
+      title: "⚔️ ONLINE 1V1 RACE (BARENG TEMAN)",
+      sub: "Buat / Gabung Kode Room • Lihat Pesawat & Rank Lawan",
+      pressed: race1v1.modalOpen,
+      radius: 15,
+      tint: "rgba(249, 115, 22, 0.34)",
+      border: "rgba(253, 186, 116, 0.88)",
+      titleFont: isPortrait ? "bold 14px sans-serif" : "bold 16px sans-serif",
+      subFont: "11px sans-serif"
+    });
+
     setTextShadow(true);
     ctx.fillStyle = "rgba(255, 255, 255, 0.92)";
     ctx.font = "12px monospace";
@@ -4283,6 +4797,139 @@
     if (leaderboardState.open) {
       drawLeaderboardModal(m.lbPanel);
     }
+
+    // Draw Online 1v1 Room Modal when opened
+    if (race1v1.modalOpen) {
+      draw1v1RoomModal(m.racePanel);
+    }
+  }
+
+  function draw1v1RoomModal(rp) {
+    ctx.fillStyle = "rgba(6, 14, 30, 0.65)";
+    ctx.fillRect(0, 0, W, H);
+
+    const { box, closeBtn, createBtn, joinBtn, startBtn } = rp;
+    pathRoundRect(box.x, box.y, box.w, box.h, 22);
+    ctx.fillStyle = "rgba(15, 26, 48, 0.94)";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(253, 186, 116, 0.88)";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    setTextShadow(true);
+    ctx.fillStyle = "#fdba74";
+    ctx.font = "bold 15px monospace";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillText("⚔️ ONLINE 1V1 RACE (SOC 12KM)", box.x + 22, box.y + 29);
+    setTextShadow(false);
+
+    drawGlassButton(closeBtn, {
+      title: "✕",
+      pressed: false,
+      radius: 9,
+      tint: "rgba(239, 68, 68, 0.36)",
+      border: "rgba(254, 202, 202, 0.75)",
+      titleFont: "bold 14px sans-serif"
+    });
+
+    const myRank = getPilotRankById(pilotDeviceId, pilotCallsign);
+    const myStyle = getRankStyle(myRank);
+
+    // Room Code Box
+    pathRoundRect(box.x + 20, box.y + 54, box.w - 40, 56, 12);
+    ctx.fillStyle = "rgba(255, 255, 255, 0.08)";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.25)";
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+
+    setTextShadow(true);
+    ctx.fillStyle = "#cbd5e1";
+    ctx.font = "bold 11px monospace";
+    ctx.textAlign = "center";
+    ctx.fillText(race1v1.active ? "KODE ROOM AKTIF (BAGIKAN KE TEMAN):" : "BELUM ADA ROOM AKTIF", box.x + box.w * 0.5, box.y + 72);
+
+    ctx.fillStyle = race1v1.active ? "#fef08a" : "#94a3b8";
+    ctx.font = "bold 22px monospace";
+    ctx.fillText(race1v1.active ? race1v1.roomCode : "------", box.x + box.w * 0.5, box.y + 95);
+
+    // Player 1 (Self) Slot
+    const slot1Y = box.y + 122;
+    pathRoundRect(box.x + 20, slot1Y, box.w - 40, 42, 10);
+    ctx.fillStyle = "rgba(56, 189, 248, 0.16)";
+    ctx.fill();
+
+    ctx.textAlign = "left";
+    ctx.font = "bold 12px monospace";
+    ctx.fillStyle = myStyle.color;
+    const myDisplay = myStyle.tag ? `[${myStyle.tag}] ${pilotCallsign}` : pilotCallsign;
+    ctx.fillText(`P1 (KAMU): ${myDisplay}`, box.x + 32, slot1Y + 21);
+
+    ctx.textAlign = "right";
+    ctx.fillStyle = "#bbf7d0";
+    ctx.fillText("SIAP", box.x + box.w - 32, slot1Y + 21);
+
+    // Player 2 (Rival) Slot
+    const slot2Y = box.y + 172;
+    pathRoundRect(box.x + 20, slot2Y, box.w - 40, 42, 10);
+    ctx.fillStyle = race1v1.rival ? "rgba(74, 222, 128, 0.16)" : "rgba(255, 255, 255, 0.06)";
+    ctx.fill();
+
+    ctx.textAlign = "left";
+    ctx.font = "bold 12px monospace";
+    if (race1v1.rival) {
+      const rStyle = getRankStyle(race1v1.rival.rank);
+      ctx.fillStyle = rStyle.color;
+      const rDisplay = rStyle.tag ? `[${rStyle.tag}] ${race1v1.rival.name}` : race1v1.rival.name;
+      ctx.fillText(`P2 (LAWAN): ${rDisplay}`, box.x + 32, slot2Y + 21);
+
+      ctx.textAlign = "right";
+      ctx.fillStyle = "#bbf7d0";
+      ctx.fillText("TERHUBUNG", box.x + box.w - 32, slot2Y + 21);
+    } else {
+      ctx.fillStyle = "#94a3b8";
+      ctx.fillText("P2 (LAWAN): Menunggu teman masuk...", box.x + 32, slot2Y + 21);
+    }
+
+    // Status / Error Info
+    ctx.textAlign = "center";
+    ctx.font = "bold 11px sans-serif";
+    ctx.fillStyle = race1v1.error ? "#fca5a5" : "#e0f2fe";
+    ctx.fillText(race1v1.error || race1v1.infoText || "Buat room baru atau gabung pakai kode teman", box.x + box.w * 0.5, box.y + 234);
+    setTextShadow(false);
+
+    drawGlassButton(createBtn, {
+      title: "+ BUAT ROOM",
+      pressed: false,
+      radius: 11,
+      tint: "rgba(56, 189, 248, 0.34)",
+      titleFont: "bold 12px monospace"
+    });
+
+    drawGlassButton(joinBtn, {
+      title: "🔑 GABUNG ROOM",
+      pressed: false,
+      radius: 11,
+      tint: "rgba(250, 204, 21, 0.30)",
+      titleFont: "bold 12px monospace"
+    });
+
+    const canStart = race1v1.active && race1v1.isHost;
+    drawGlassButton(startBtn, {
+      title: canStart
+        ? race1v1.rival
+          ? "🚀 MULAI BALAPAN 1V1 SEKARANG!"
+          : "🚀 MULAI SEKARANG (MENUNGGU LAWAN)"
+        : race1v1.active
+        ? "⏳ MENUNGGU HOST MEMULAI..."
+        : "BUAT / GABUNG ROOM DULU",
+      pressed: false,
+      radius: 11,
+      tint: canStart ? "rgba(74, 222, 128, 0.38)" : "rgba(255, 255, 255, 0.12)",
+      border: canStart ? "#bbf7d0" : "rgba(255, 255, 255, 0.35)",
+      titleFont: "bold 12px monospace"
+    });
   }
 
   function drawLeaderboardModal(lp) {
@@ -4429,8 +5076,8 @@
     ctx.fillText(`MISSION ACCOMPLISHED • SOC (12.00 KM) • ${env.weather.label}`, W * 0.5, s.cardY + 46);
 
     ctx.fillStyle = "#ffffff";
-    ctx.font = isPortrait ? "bold 32px sans-serif" : "bold 38px sans-serif";
-    ctx.fillText("PENDARATAN SUKSES", W * 0.5, s.cardY + 94);
+    ctx.font = isPortrait ? "bold 28px sans-serif" : "bold 34px sans-serif";
+    ctx.fillText(race1v1.active && race1v1.winnerText ? race1v1.winnerText : "PENDARATAN SUKSES", W * 0.5, s.cardY + 94);
 
     ctx.fillStyle = "#fef08a";
     ctx.font = isPortrait ? "bold 62px monospace" : "bold 72px monospace";
@@ -4508,6 +5155,7 @@
 
     drawAirportsAndTerrain(env);
     drawSkyRings();
+    drawRivalAircraft(env);
     drawAircraft(env);
 
     for (const c of clouds) {
@@ -4530,10 +5178,27 @@
     state.strobeTimer += dt;
     updateBgmScheduler(dt);
 
-    if (scene === "timeflight" || scene === "freeflight") {
+    if (scene === "timeflight" || scene === "freeflight" || scene === "race1v1") {
       updateFlight(dt);
     }
     updateWeatherEffects(dt);
+
+    // Smoothly interpolate rival aircraft position & pitch
+    if (race1v1.active && race1v1.rival) {
+      const blend = Math.min(1, dt * 10);
+      race1v1.rival.x += (race1v1.rival.targetX - race1v1.rival.x) * blend;
+      race1v1.rival.y += (race1v1.rival.targetY - race1v1.rival.y) * blend;
+      race1v1.rival.pitch += (race1v1.rival.targetPitch - race1v1.rival.pitch) * blend;
+    }
+
+    // Periodic Firebase sync when 1v1 room is active (lobby or racing)
+    if (race1v1.active) {
+      const intervalMs = scene === "race1v1" ? 140 : 650;
+      if (now - race1v1.lastSyncAt >= intervalMs) {
+        race1v1.lastSyncAt = now;
+        sync1v1RoomStep();
+      }
+    }
 
     render();
     requestAnimationFrame(loop);
