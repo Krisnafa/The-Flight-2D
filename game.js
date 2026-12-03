@@ -758,6 +758,200 @@
   if (!Number.isFinite(bestTime) || bestTime <= 0) bestTime = null;
 
   // =========================================================================
+  // ONLINE LEADERBOARD SYSTEM (Firebase Realtime Database + Offline Queue)
+  // =========================================================================
+  const FIREBASE_DB_URL = "https://the-flight-2d-dbba3-default-rtdb.asia-southeast1.firebasedatabase.app";
+  const PILOT_NAME_KEY = "theflight2d_pilot_callsign";
+  const PILOT_ID_KEY = "theflight2d_pilot_id";
+  const PENDING_SCORE_KEY = "theflight2d_pending_lb_score";
+
+  function sanitizeCallsign(raw) {
+    const cleaned = String(raw || "")
+      .replace(/[^a-zA-Z0-9 _.-]/g, "")
+      .trim()
+      .toUpperCase()
+      .slice(0, 14);
+    return cleaned.length >= 2 ? cleaned : "KURIZU";
+  }
+
+  let pilotCallsign = sanitizeCallsign(localStorage.getItem(PILOT_NAME_KEY) || "KURIZU");
+  try {
+    localStorage.setItem(PILOT_NAME_KEY, pilotCallsign);
+  } catch (_) {}
+
+  let pilotDeviceId = localStorage.getItem(PILOT_ID_KEY);
+  if (!pilotDeviceId || !/^[a-zA-Z0-9_-]{6,32}$/.test(pilotDeviceId)) {
+    pilotDeviceId = "pilot_" + Math.random().toString(36).slice(2, 10) + "_" + Date.now().toString(36).slice(-4);
+    try {
+      localStorage.setItem(PILOT_ID_KEY, pilotDeviceId);
+    } catch (_) {}
+  }
+
+  function setPilotCallsign(newName) {
+    pilotCallsign = sanitizeCallsign(newName);
+    try {
+      localStorage.setItem(PILOT_NAME_KEY, pilotCallsign);
+    } catch (_) {}
+  }
+
+  function promptPilotCallsign() {
+    try {
+      const input = window.prompt("Masukkan Nama / Callsign Pilot (2-14 karakter):", pilotCallsign);
+      if (input !== null) {
+        setPilotCallsign(input);
+        showStatus(`CALLSIGN PILOT: ${pilotCallsign}`, 2.5);
+        // If player already has a best score, re-sync with updated callsign
+        if (bestTime !== null && bestTime >= 45) {
+          const w = getActiveWeather();
+          submitLeaderboardScore(bestTime, w.id === "hujan" ? "HUJAN" : "CERAH", state.landingRating || "SMOOTH");
+        }
+      }
+    } catch (_) {}
+  }
+
+  const leaderboardState = {
+    open: false,
+    entries: [],
+    loading: false,
+    error: "",
+    statusText: "",
+    lastSubmitOk: false,
+    lastUpdated: 0
+  };
+
+  function getPendingScore() {
+    try {
+      const raw = localStorage.getItem(PENDING_SCORE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.time === "number" && parsed.time >= 45 && parsed.time <= 3600) {
+        return parsed;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function savePendingScore(payload) {
+    try {
+      localStorage.setItem(PENDING_SCORE_KEY, JSON.stringify(payload));
+    } catch (_) {}
+  }
+
+  function clearPendingScore() {
+    try {
+      localStorage.removeItem(PENDING_SCORE_KEY);
+    } catch (_) {}
+  }
+
+  async function fetchLeaderboard(force = false) {
+    const now = Date.now();
+    if (!force && leaderboardState.loading) return;
+    if (!force && now - leaderboardState.lastUpdated < 8000 && leaderboardState.entries.length > 0) {
+      return;
+    }
+
+    leaderboardState.loading = true;
+    leaderboardState.error = "";
+
+    try {
+      const url = `${FIREBASE_DB_URL}/leaderboard.json?orderBy=%22time%22&limitToFirst=15`;
+      const res = await fetch(url, { cache: "no-store" });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const data = await res.json();
+      const list = [];
+
+      if (data && typeof data === "object") {
+        for (const [id, item] of Object.entries(data)) {
+          if (!item || typeof item.time !== "number") continue;
+          if (item.time < 45 || item.time > 3600) continue;
+          list.push({
+            id,
+            name: sanitizeCallsign(item.name || "PILOT"),
+            time: Math.round(item.time),
+            weather: String(item.weather || "CERAH").toUpperCase().slice(0, 10),
+            rating: String(item.rating || "LANDED").slice(0, 24),
+            updatedAt: Number(item.updatedAt || 0)
+          });
+        }
+      }
+
+      list.sort((a, b) => a.time - b.time || a.updatedAt - b.updatedAt);
+      leaderboardState.entries = list.slice(0, 10);
+      leaderboardState.lastUpdated = Date.now();
+      leaderboardState.error = "";
+    } catch (_) {
+      leaderboardState.error = "Gagal memuat papan skor online (cek koneksi)";
+    } finally {
+      leaderboardState.loading = false;
+    }
+  }
+
+  async function submitLeaderboardScore(timeSec, weatherTag, ratingText) {
+    const cleanTime = Math.round(Number(timeSec) || 0);
+    if (cleanTime < 45 || cleanTime > 3600) {
+      leaderboardState.statusText = "Skor di luar batas validasi (<45s)";
+      leaderboardState.lastSubmitOk = false;
+      return;
+    }
+
+    const payload = {
+      name: pilotCallsign,
+      time: cleanTime,
+      weather: String(weatherTag || "CERAH").toUpperCase().slice(0, 10),
+      rating: String(ratingText || "SMOOTH").slice(0, 24),
+      updatedAt: Date.now()
+    };
+
+    leaderboardState.statusText = "Mengirim skor ke Leaderboard...";
+    leaderboardState.lastSubmitOk = false;
+
+    try {
+      // Check existing entry for this pilotDeviceId so we only overwrite if faster
+      const checkUrl = `${FIREBASE_DB_URL}/leaderboard/${encodeURIComponent(pilotDeviceId)}.json`;
+      const existingRes = await fetch(checkUrl, { cache: "no-store" });
+      if (existingRes.ok) {
+        const existing = await existingRes.json();
+        if (existing && typeof existing.time === "number" && existing.time < cleanTime) {
+          leaderboardState.statusText = `Rekor terbaikmu tetap ${existing.time}s`;
+          leaderboardState.lastSubmitOk = true;
+          clearPendingScore();
+          await fetchLeaderboard(true);
+          return;
+        }
+      }
+
+      const putRes = await fetch(checkUrl, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+
+      if (!putRes.ok) {
+        throw new Error(`HTTP ${putRes.status}`);
+      }
+
+      clearPendingScore();
+      leaderboardState.statusText = "Terkirim ke Leaderboard Online!";
+      leaderboardState.lastSubmitOk = true;
+      await fetchLeaderboard(true);
+    } catch (_) {
+      savePendingScore(payload);
+      leaderboardState.statusText = "Offline — skor disimpan & siap dikirim";
+      leaderboardState.lastSubmitOk = false;
+    }
+  }
+
+  // Try syncing any pending offline score on startup
+  const initialPending = getPendingScore();
+  if (initialPending) {
+    submitLeaderboardScore(initialPending.time, initialPending.weather, initialPending.rating);
+  } else {
+    fetchLeaderboard(true);
+  }
+
+  // =========================================================================
   // WORLD SCALE & LONG-RANGE AIRPORT SPACING
   // 12.00 KM (12,000 M) between airports = ~90 seconds (1.5 mins) at 100% throttle
   // =========================================================================
@@ -1192,11 +1386,24 @@
       doneBtn: { x: popX + 28, y: popY + popH - 48, w: popW - 56, h: 36 }
     };
 
+    const lbPopW = Math.min(cardW - 24, 520);
+    const lbPopH = isPortrait ? Math.min(H - 56, 540) : Math.min(H - 44, 460);
+    const lbPopX = W * 0.5 - lbPopW * 0.5;
+    const lbPopY = H * 0.5 - lbPopH * 0.5;
+
+    const lbPanel = {
+      box: { x: lbPopX, y: lbPopY, w: lbPopW, h: lbPopH },
+      closeBtn: { x: lbPopX + lbPopW - 44, y: lbPopY + 14, w: 30, h: 30 },
+      refreshBtn: { x: lbPopX + 20, y: lbPopY + lbPopH - 48, w: (lbPopW - 52) * 0.48, h: 36 },
+      nameBtn: { x: lbPopX + 20 + (lbPopW - 52) * 0.48 + 12, y: lbPopY + lbPopH - 48, w: (lbPopW - 52) * 0.52, h: 36 }
+    };
+
     if (isPortrait) {
       const innerW = cardW - 44;
-      const topGap = 10;
-      const bgmW = Math.round(innerW * 0.38);
-      const timeW = innerW - bgmW - topGap;
+      const topGap = 8;
+      const lbW = 92;
+      const bgmW = 112;
+      const timeW = Math.max(110, innerW - bgmW - lbW - topGap * 2);
 
       const gap = 8;
       const w3 = (innerW - gap * 2) / 3;
@@ -1216,7 +1423,9 @@
         cardH,
         timeBtn: { x: cardX + 22, y: cardY + 144, w: timeW, h: 38 },
         bgmBtn: { x: cardX + 22 + timeW + topGap, y: cardY + 144, w: bgmW, h: 38 },
+        lbBtn: { x: cardX + 22 + timeW + bgmW + topGap * 2, y: cardY + 144, w: lbW, h: 38 },
         bgmPanel,
+        lbPanel,
         weatherLabelY: cardY + 198,
         weatherBtns,
         btnTime: { x: cardX + 22, y: cardY + 266, w: innerW, h: btnH },
@@ -1225,9 +1434,10 @@
     }
 
     const innerW = cardW - 48;
-    const topGap = 12;
-    const bgmW = 196;
-    const timeW = innerW - bgmW - topGap;
+    const topGap = 10;
+    const lbW = 132;
+    const bgmW = 152;
+    const timeW = Math.max(180, innerW - bgmW - lbW - topGap * 2);
 
     const wGap = 10;
     const pillW = (innerW - wGap * 2) / 3;
@@ -1249,7 +1459,9 @@
       cardH,
       timeBtn: { x: cardX + 24, y: cardY + 138, w: timeW, h: 38 },
       bgmBtn: { x: cardX + 24 + timeW + topGap, y: cardY + 138, w: bgmW, h: 38 },
+      lbBtn: { x: cardX + 24 + timeW + bgmW + topGap * 2, y: cardY + 138, w: lbW, h: 38 },
       bgmPanel,
+      lbPanel,
       weatherLabelY: cardY + 190,
       weatherBtns,
       btnTime: { x: cardX + 24, y: cardY + 258, w: btnW, h: btnH },
@@ -1408,6 +1620,39 @@
         return;
       }
 
+      if (leaderboardState.open) {
+        const lp = m.lbPanel;
+        if (pointInRect(pt.x, pt.y, lp.closeBtn) || !pointInRect(pt.x, pt.y, lp.box)) {
+          leaderboardState.open = false;
+          return;
+        }
+        if (pointInRect(pt.x, pt.y, lp.refreshBtn)) {
+          const pending = getPendingScore();
+          if (pending) {
+            submitLeaderboardScore(pending.time, pending.weather, pending.rating);
+          } else {
+            fetchLeaderboard(true);
+          }
+          return;
+        }
+        if (pointInRect(pt.x, pt.y, lp.nameBtn)) {
+          promptPilotCallsign();
+          return;
+        }
+        return;
+      }
+
+      if (pointInRect(pt.x, pt.y, m.lbBtn)) {
+        leaderboardState.open = true;
+        const pending = getPendingScore();
+        if (pending) {
+          submitLeaderboardScore(pending.time, pending.weather, pending.rating);
+        } else {
+          fetchLeaderboard(true);
+        }
+        return;
+      }
+
       if (pointInRect(pt.x, pt.y, m.bgmBtn)) {
         uiPress.bgm = true;
         bgmMenuOpen = true;
@@ -1553,49 +1798,117 @@
     handlePointerUp(e.pointerId);
   });
 
-  // Keyboard Controls
+  // Keyboard Controls (Dual Arrow Keys + WASD Letters + Full Menu & Flight Shortcuts)
   const keys = new Set();
-  window.addEventListener("keydown", (e) => {
-    initAudio();
-    keys.add(e.code);
+  const PREVENT_SCROLL_KEYS = new Set([
+    "ArrowUp",
+    "ArrowDown",
+    "ArrowLeft",
+    "ArrowRight",
+    "Space"
+  ]);
 
-    if (scene === "menu" && bgmMenuOpen) {
-      if (e.code === "ArrowLeft" || e.code === "KeyA") {
-        setBgmVolume(audio.bgmVolume - 0.05);
-      } else if (e.code === "ArrowRight" || e.code === "KeyD") {
-        setBgmVolume(audio.bgmVolume + 0.05);
-      } else if (e.code === "Escape" || e.code === "Enter") {
-        bgmMenuOpen = false;
+  let menuSelectedMode = 0; // 0 = TIME FLIGHT, 1 = FREE FLIGHT
+
+  window.addEventListener(
+    "keydown",
+    (e) => {
+      if (PREVENT_SCROLL_KEYS.has(e.code)) {
+        e.preventDefault();
       }
-      return;
-    }
+      initAudio();
+      keys.add(e.code);
 
-    if (e.code === "KeyT") {
-      cycleTimeMode();
-    } else if (e.code === "KeyC") {
-      cycleWeatherMode();
-    } else if (e.code === "KeyM" && scene === "menu") {
-      bgmMenuOpen = !bgmMenuOpen;
-    }
+      if (scene === "menu") {
+        if (bgmMenuOpen) {
+          if (e.code === "ArrowLeft" || e.code === "KeyA") {
+            setBgmVolume(audio.bgmVolume - 0.05);
+          } else if (e.code === "ArrowRight" || e.code === "KeyD") {
+            setBgmVolume(audio.bgmVolume + 0.05);
+          } else if (e.code === "Escape" || e.code === "Enter" || e.code === "Space") {
+            bgmMenuOpen = false;
+          }
+          return;
+        }
 
-    if (scene === "timeflight" || scene === "freeflight") {
-      if (e.code === "KeyE" && !state.crashed) {
-        state.engine = !state.engine;
-        if (state.engine && state.throttle < 0.15) state.throttle = 0.25;
-      } else if (e.code === "KeyG" && !state.crashed) {
-        toggleGear();
-      } else if (e.code === "KeyR") {
-        resetFlight(scene);
-      } else if (e.code === "KeyF") {
-        toggleFullscreen();
-      } else if (e.code === "Escape") {
-        updateAudio(false, 0);
-        scene = "menu";
+        if (e.code === "ArrowLeft" || e.code === "KeyA" || e.code === "ArrowUp" || e.code === "KeyW") {
+          menuSelectedMode = 0;
+        } else if (e.code === "ArrowRight" || e.code === "KeyD" || e.code === "ArrowDown" || e.code === "KeyS") {
+          menuSelectedMode = 1;
+        } else if (e.code === "Enter" || e.code === "Space") {
+          resetFlight(menuSelectedMode === 0 ? "timeflight" : "freeflight");
+          return;
+        } else if (e.code === "Digit1" || e.code === "Numpad1") {
+          resetFlight("timeflight");
+          return;
+        } else if (e.code === "Digit2" || e.code === "Numpad2") {
+          resetFlight("freeflight");
+          return;
+        }
       }
-    }
-  });
+
+      if (scene === "score") {
+        if (e.code === "Enter" || e.code === "Space" || e.code === "KeyR") {
+          resetFlight("timeflight");
+          return;
+        } else if (e.code === "Escape") {
+          scene = "menu";
+          return;
+        }
+      }
+
+      if (e.code === "KeyT") {
+        cycleTimeMode();
+      } else if (e.code === "KeyC") {
+        cycleWeatherMode();
+      } else if (e.code === "KeyM") {
+        if (scene === "menu") {
+          bgmMenuOpen = !bgmMenuOpen;
+        } else {
+          audio.muted = !audio.muted;
+          updateAudio(state.engine, state.rpm);
+        }
+      }
+
+      if (scene === "timeflight" || scene === "freeflight") {
+        if ((state.crashed || state.landedSuccess) && (e.code === "Enter" || e.code === "Space")) {
+          resetFlight(scene);
+          return;
+        }
+        if (e.code === "KeyE" && !state.crashed) {
+          state.engine = !state.engine;
+          if (state.engine && state.throttle < 0.15) state.throttle = 0.25;
+        } else if (e.code === "KeyG" && !state.crashed) {
+          toggleGear();
+        } else if (e.code === "KeyB" && !state.crashed) {
+          state.input.brake = true;
+        } else if (e.code === "KeyR") {
+          resetFlight(scene);
+        } else if (e.code === "KeyF") {
+          toggleFullscreen();
+        } else if (e.code === "Escape") {
+          updateAudio(false, 0);
+          scene = "menu";
+        }
+      }
+    },
+    { passive: false }
+  );
+
   window.addEventListener("keyup", (e) => {
     keys.delete(e.code);
+    if (e.code === "KeyB") {
+      state.input.brake = false;
+    }
+  });
+
+  window.addEventListener("blur", () => {
+    keys.clear();
+    state.input.throttleUp = false;
+    state.input.throttleDown = false;
+    state.input.noseUp = false;
+    state.input.noseDown = false;
+    state.input.brake = false;
   });
 
   function spawnCrashParticles(burstCount) {
@@ -1786,7 +2099,7 @@
     const thrDown = state.input.throttleDown || keys.has("KeyA") || keys.has("ArrowLeft");
     const noseUp = state.input.noseUp || keys.has("KeyW") || keys.has("ArrowUp");
     const noseDown = state.input.noseDown || keys.has("KeyS") || keys.has("ArrowDown");
-    const braking = state.input.brake || keys.has("Space");
+    const braking = state.input.brake || keys.has("Space") || keys.has("KeyB");
     state.brake = braking;
 
     if (thrUp) {
@@ -2007,6 +2320,12 @@
         bestTime = state.finalTime;
         localStorage.setItem(BEST_KEY, String(bestTime));
       }
+      const activeWx = getActiveWeather();
+      submitLeaderboardScore(
+        state.finalTime,
+        activeWx.id === "hujan" ? "HUJAN" : "CERAH",
+        state.landingRating || "SMOOTH LANDING"
+      );
       scene = "score";
       return;
     }
@@ -3516,7 +3835,7 @@
       titleFont: isPortrait ? "bold 13px monospace" : "bold 14px monospace"
     });
 
-    const brakeActive = state.input.brake || keys.has("Space");
+    const brakeActive = state.input.brake || keys.has("Space") || keys.has("KeyB");
     drawGlassButton(hud.brakeBtn, {
       title: state.reversing ? "REVERSE ◀" : "BRAKE / REV",
       pressed: brakeActive,
@@ -3878,6 +4197,16 @@
       titleFont: "bold 12px monospace"
     });
 
+    // Leaderboard Online Button in Main Menu
+    drawGlassButton(m.lbBtn, {
+      title: isPortrait ? "🏆 TOP 10" : "🏆 LEADERBOARD",
+      pressed: leaderboardState.open,
+      radius: 11,
+      tint: leaderboardState.open ? "rgba(250, 204, 21, 0.42)" : "rgba(74, 222, 128, 0.26)",
+      border: leaderboardState.open ? "#fef08a" : "rgba(255, 255, 255, 0.65)",
+      titleFont: "bold 12px monospace"
+    });
+
     // Weather Selection Header & 2 Weather Pills (CERAH & HUJAN)
     setTextShadow(true);
     ctx.fillStyle = "#fef08a";
@@ -3913,6 +4242,8 @@
       sub: bestTime ? `SOC (12.00 KM) • Rekor: ${bestTime}s` : "Terbang ke SOC (12.00 KM)",
       pressed: uiPress.menuTime,
       radius: 16,
+      tint: menuSelectedMode === 0 ? "rgba(56, 189, 248, 0.30)" : "rgba(255, 255, 255, 0.22)",
+      border: menuSelectedMode === 0 ? "#fef08a" : "rgba(255, 255, 255, 0.65)",
       titleFont: "bold 20px sans-serif",
       subFont: "13px sans-serif"
     });
@@ -3923,6 +4254,8 @@
       sub: "Jelajah Bebas • Jarak 12.00 KM",
       pressed: uiPress.menuFree,
       radius: 16,
+      tint: menuSelectedMode === 1 ? "rgba(56, 189, 248, 0.30)" : "rgba(255, 255, 255, 0.22)",
+      border: menuSelectedMode === 1 ? "#fef08a" : "rgba(255, 255, 255, 0.65)",
       titleFont: "bold 20px sans-serif",
       subFont: "13px sans-serif"
     });
@@ -3944,6 +4277,130 @@
     if (bgmMenuOpen) {
       drawBgmSettingsModal(m.bgmPanel);
     }
+
+    // Draw Online Leaderboard Modal when opened
+    if (leaderboardState.open) {
+      drawLeaderboardModal(m.lbPanel);
+    }
+  }
+
+  function drawLeaderboardModal(lp) {
+    ctx.fillStyle = "rgba(6, 14, 30, 0.62)";
+    ctx.fillRect(0, 0, W, H);
+
+    const { box, closeBtn, refreshBtn, nameBtn } = lp;
+
+    pathRoundRect(box.x, box.y, box.w, box.h, 22);
+    ctx.fillStyle = "rgba(15, 26, 48, 0.92)";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(254, 240, 138, 0.85)";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    setTextShadow(true);
+    ctx.fillStyle = "#fef08a";
+    ctx.font = "bold 15px monospace";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillText("🏆 GLOBAL LEADERBOARD (SOC 12KM)", box.x + 22, box.y + 29);
+
+    ctx.fillStyle = "#bae6fd";
+    ctx.font = "bold 11px monospace";
+    ctx.textAlign = "right";
+    ctx.fillText(`PILOT: ${pilotCallsign}`, box.x + box.w - 54, box.y + 29);
+    setTextShadow(false);
+
+    drawGlassButton(closeBtn, {
+      title: "✕",
+      pressed: false,
+      radius: 9,
+      tint: "rgba(239, 68, 68, 0.36)",
+      border: "rgba(254, 202, 202, 0.75)",
+      titleFont: "bold 14px sans-serif"
+    });
+
+    const listTop = box.y + 54;
+    const listH = box.h - 114;
+    pathRoundRect(box.x + 18, listTop, box.w - 36, listH, 14);
+    ctx.fillStyle = "rgba(255, 255, 255, 0.06)";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.22)";
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+
+    if (leaderboardState.loading) {
+      setTextShadow(true);
+      ctx.fillStyle = "#e0f2fe";
+      ctx.font = "bold 14px monospace";
+      ctx.textAlign = "center";
+      ctx.fillText("Memuat peringkat online...", box.x + box.w * 0.5, listTop + listH * 0.5);
+      setTextShadow(false);
+    } else if (leaderboardState.error) {
+      setTextShadow(true);
+      ctx.fillStyle = "#fca5a5";
+      ctx.font = "bold 13px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(leaderboardState.error, box.x + box.w * 0.5, listTop + listH * 0.5);
+      setTextShadow(false);
+    } else if (leaderboardState.entries.length === 0) {
+      setTextShadow(true);
+      ctx.fillStyle = "#cbd5e1";
+      ctx.font = "bold 13px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText("Belum ada catatan waktu. Jadilah yang pertama!", box.x + box.w * 0.5, listTop + listH * 0.5);
+      setTextShadow(false);
+    } else {
+      const maxRows = Math.min(10, leaderboardState.entries.length);
+      const rowH = Math.max(24, Math.min(32, Math.floor((listH - 12) / 10)));
+
+      for (let i = 0; i < maxRows; i++) {
+        const entry = leaderboardState.entries[i];
+        const ry = listTop + 8 + i * rowH;
+        const isMe = entry.id === pilotDeviceId;
+
+        if (isMe) {
+          pathRoundRect(box.x + 24, ry - 2, box.w - 48, rowH - 3, 7);
+          ctx.fillStyle = "rgba(56, 189, 248, 0.24)";
+          ctx.fill();
+        }
+
+        const rankColor = i === 0 ? "#facc15" : i === 1 ? "#e2e8f0" : i === 2 ? "#fb923c" : "#94a3b8";
+        ctx.font = "bold 12px monospace";
+        ctx.textBaseline = "middle";
+
+        ctx.fillStyle = rankColor;
+        ctx.textAlign = "left";
+        ctx.fillText(`#${i + 1}`, box.x + 30, ry + rowH * 0.45);
+
+        ctx.fillStyle = isMe ? "#fef08a" : "#ffffff";
+        ctx.fillText(entry.name, box.x + 64, ry + rowH * 0.45);
+
+        ctx.fillStyle = entry.weather === "HUJAN" ? "#7dd3fc" : "#bbf7d0";
+        ctx.textAlign = "center";
+        ctx.fillText(entry.weather, box.x + box.w * 0.64, ry + rowH * 0.45);
+
+        ctx.fillStyle = "#fef08a";
+        ctx.textAlign = "right";
+        ctx.fillText(`${entry.time}s`, box.x + box.w - 30, ry + rowH * 0.45);
+      }
+    }
+
+    const hasPending = Boolean(getPendingScore());
+    drawGlassButton(refreshBtn, {
+      title: hasPending ? "⬆ KIRIM ULANG" : "⟳ REFRESH",
+      pressed: false,
+      radius: 10,
+      tint: hasPending ? "rgba(250, 204, 21, 0.34)" : "rgba(255, 255, 255, 0.16)",
+      titleFont: "bold 12px monospace"
+    });
+
+    drawGlassButton(nameBtn, {
+      title: `✏ NAMA: ${pilotCallsign}`,
+      pressed: false,
+      radius: 10,
+      tint: "rgba(56, 189, 248, 0.32)",
+      titleFont: "bold 12px monospace"
+    });
   }
 
   function drawScore(env) {
@@ -3989,6 +4446,12 @@
     ctx.fillStyle = "#e0f2fe";
     ctx.font = "bold 15px sans-serif";
     ctx.fillText(state.landingRating || "SMOOTH LANDING", W * 0.5, s.cardY + 272);
+
+    if (leaderboardState.statusText) {
+      ctx.fillStyle = leaderboardState.lastSubmitOk ? "#bbf7d0" : "#fde68a";
+      ctx.font = "bold 12px monospace";
+      ctx.fillText(leaderboardState.statusText, W * 0.5, s.cardY + 300);
+    }
     setTextShadow(false);
 
     drawGlassButton(s.againBtn, {
