@@ -881,8 +881,9 @@
       leaderboardState.entries = list.slice(0, 10);
       leaderboardState.lastUpdated = Date.now();
       leaderboardState.error = "";
-    } catch (_) {
-      leaderboardState.error = "Gagal memuat papan skor online (cek koneksi)";
+    } catch (err) {
+      const msg = err && err.message ? err.message : String(err);
+      leaderboardState.error = `Gagal memuat (${msg})`;
     } finally {
       leaderboardState.loading = false;
     }
@@ -1319,9 +1320,9 @@
     const topY = 18;
     const leftEnd = 178;
     const rightStart = W - 294;
-    const availW = Math.max(290, rightStart - leftEnd - 24);
-    const teleW = Math.min(460, availW);
-    const teleX = leftEnd + 12 + (availW - teleW) * 0.5;
+    const maxSymHalf = Math.max(80, Math.min(W * 0.5 - leftEnd - 12, rightStart - W * 0.5 - 12));
+    const teleW = Math.min(460, maxSymHalf * 2);
+    const teleX = W * 0.5 - teleW * 0.5;
 
     return {
       menuBtn: { x: 18, y: topY, w: 68, h: 44 },
