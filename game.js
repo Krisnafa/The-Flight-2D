@@ -1047,6 +1047,8 @@
           ready: true,
           x: 0,
           y: -24,
+          vx: 0,
+          vy: 0,
           pitch: -0.02,
           rpm: 0,
           gearDeploy: 1,
@@ -1137,6 +1139,8 @@
           ready: true,
           x: 0,
           y: -24,
+          vx: 0,
+          vy: 0,
           pitch: -0.02,
           rpm: 0,
           gearDeploy: 1,
@@ -1175,6 +1179,15 @@
     } catch (_) {}
   }
 
+  function fetchWithTimeout(url, opts = {}, timeoutMs = 1400) {
+    if (typeof AbortController === "undefined") {
+      return fetch(url, opts);
+    }
+    const ctrl = new AbortController();
+    const tid = setTimeout(() => ctrl.abort(), timeoutMs);
+    return fetch(url, { ...opts, signal: ctrl.signal }).finally(() => clearTimeout(tid));
+  }
+
   async function sync1v1RoomStep() {
     if (!race1v1.active || !race1v1.roomCode || race1v1.syncBusy) return;
     race1v1.syncBusy = true;
@@ -1184,13 +1197,14 @@
       const now = Date.now();
       const myRank = getPilotRankById(pilotDeviceId, pilotCallsign);
 
-      // Push own telemetry during lobby / racing
       const myPayload = {
         name: pilotCallsign,
         rank: myRank,
         ready: true,
         x: Math.round(state.x * 10) / 10,
         y: Math.round(state.y * 10) / 10,
+        vx: Math.round(state.vx * 10) / 10,
+        vy: Math.round(state.vy * 10) / 10,
         pitch: Math.round(state.pitch * 1000) / 1000,
         rpm: Math.round(state.rpm * 100) / 100,
         gearDeploy: Math.round(state.gearDeploy * 100) / 100,
@@ -1201,37 +1215,47 @@
       };
 
       const myUrl = `${FIREBASE_DB_URL}/rooms/${codeEnc}/players/${encodeURIComponent(pilotDeviceId)}.json`;
-      await fetch(myUrl, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(myPayload)
-      });
-
-      // Read full room snapshot
       const roomUrl = `${FIREBASE_DB_URL}/rooms/${codeEnc}.json`;
-      const res = await fetch(roomUrl, { cache: "no-store" });
-      if (!res.ok) return;
+
+      // Push own telemetry and read room snapshot in parallel
+      const [, res] = await Promise.all([
+        fetchWithTimeout(myUrl, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(myPayload)
+        }),
+        fetchWithTimeout(roomUrl, { cache: "no-store" })
+      ]);
+
+      if (!res || !res.ok) return;
       const roomData = await res.json();
       if (!roomData || typeof roomData !== "object") return;
 
-      // Sync rival player
       const players = roomData.players || {};
       const rivalId = Object.keys(players).find((pid) => pid !== pilotDeviceId);
       if (rivalId && players[rivalId]) {
         const rp = players[rivalId];
         const rName = sanitizeCallsign(rp.name || "RIVAL");
         const rRank = typeof rp.rank === "number" ? rp.rank : getPilotRankById(rivalId, rName);
+        const rx = Number(rp.x) || 0;
+        const ry = Number(rp.y) || -24;
+        const rvx = rp.crashed || rp.finished ? 0 : Number(rp.vx) || 0;
+        const rvy = rp.crashed || rp.finished ? 0 : Number(rp.vy) || 0;
+        const rPitch = Number(rp.pitch) || -0.02;
+
         if (!race1v1.rival || race1v1.rival.id !== rivalId) {
           race1v1.rival = {
             id: rivalId,
             name: rName,
             rank: rRank,
-            x: Number(rp.x) || 0,
-            y: Number(rp.y) || -24,
-            targetX: Number(rp.x) || 0,
-            targetY: Number(rp.y) || -24,
-            pitch: Number(rp.pitch) || -0.02,
-            targetPitch: Number(rp.pitch) || -0.02,
+            x: rx,
+            y: ry,
+            vx: rvx,
+            vy: rvy,
+            targetX: rx,
+            targetY: ry,
+            pitch: rPitch,
+            targetPitch: rPitch,
             rpm: Number(rp.rpm) || 0,
             gearDeploy: rp.gearDeploy !== undefined ? Number(rp.gearDeploy) : 1,
             crashed: Boolean(rp.crashed),
@@ -1240,17 +1264,22 @@
             updatedAt: Number(rp.updatedAt) || now
           };
         } else {
+          const prevUpdated = race1v1.rival.updatedAt || now;
+          const packetAgeSec = Math.max(0, Math.min(0.45, (now - (Number(rp.updatedAt) || now)) / 1000));
           race1v1.rival.name = rName;
           race1v1.rival.rank = rRank;
-          race1v1.rival.targetX = Number(rp.x) || 0;
-          race1v1.rival.targetY = Number(rp.y) || -24;
-          race1v1.rival.targetPitch = Number(rp.pitch) || -0.02;
+          race1v1.rival.vx = rvx;
+          race1v1.rival.vy = rvy;
+          // Compensate network transit age with velocity dead-reckoning
+          race1v1.rival.targetX = rx + rvx * packetAgeSec;
+          race1v1.rival.targetY = ry + rvy * packetAgeSec;
+          race1v1.rival.targetPitch = rPitch;
           race1v1.rival.rpm = Number(rp.rpm) || 0;
           race1v1.rival.gearDeploy = rp.gearDeploy !== undefined ? Number(rp.gearDeploy) : 1;
           race1v1.rival.crashed = Boolean(rp.crashed);
           race1v1.rival.finished = Boolean(rp.finished);
           race1v1.rival.finishTime = Number(rp.finishTime) || 0;
-          race1v1.rival.updatedAt = Number(rp.updatedAt) || now;
+          race1v1.rival.updatedAt = Math.max(prevUpdated, Number(rp.updatedAt) || now);
         }
       } else {
         race1v1.rival = null;
@@ -1661,15 +1690,24 @@
     const teleW = Math.min(460, maxSymHalf * 2);
     const teleX = W * 0.5 - teleW * 0.5;
 
+    const horizonX = W - 46;
+    const horizonR = 26;
+    const timeW = 94;
+    const weatherW = 92;
+    const timeX = horizonX - horizonR - 8 - timeW;
+    const weatherX = timeX - 6 - weatherW;
+    const safeRightStart = Math.max(teleX + teleW + 10, weatherX);
+    const adjTeleW = Math.max(220, safeRightStart - teleX - 8);
+
     return {
-      menuBtn: { x: 18, y: topY, w: 68, h: 44 },
-      muteBtn: { x: 92, y: topY, w: 40, h: 44 },
-      fsBtn: { x: 138, y: topY, w: 40, h: 44 },
-      weatherBtn: { x: W - 294, y: topY + 8, w: 96, h: 44 },
-      timeBtn: { x: W - 192, y: topY + 8, w: 98, h: 44 },
-      horizon: { x: W - 52, y: topY + 30, r: 32 },
-      telemetry: { x: teleX, y: topY, w: teleW, h: 58 },
-      bannerY: topY + 68,
+      menuBtn: { x: 18, y: topY, w: 66, h: 42 },
+      muteBtn: { x: 90, y: topY, w: 38, h: 42 },
+      fsBtn: { x: 134, y: topY, w: 38, h: 42 },
+      weatherBtn: { x: weatherX, y: topY + 2, w: weatherW, h: 40 },
+      timeBtn: { x: timeX, y: topY + 2, w: timeW, h: 40 },
+      horizon: { x: horizonX, y: topY + 22, r: horizonR },
+      telemetry: { x: teleX, y: topY, w: adjTeleW, h: 56 },
+      bannerY: topY + 66,
 
       thrUpBtn: { x: 24, y: H - 192, w: 84, h: 76 },
       thrDownBtn: { x: 24, y: H - 104, w: 84, h: 76 },
@@ -4081,6 +4119,86 @@
     drawPilotNameplate(rv.x, rv.y - 36, rv.name, rv.rank, distTag);
   }
 
+  function drawRivalOffscreenIndicator() {
+    if (scene !== "race1v1" || !race1v1.active || !race1v1.rival) return;
+    const rv = race1v1.rival;
+
+    // Convert rival world coordinate to logical screen coordinate
+    const sx = W * 0.5 + (rv.x - state.camX) * state.camZoom;
+    const sy = H * 0.5 + (rv.y - state.camY) * state.camZoom;
+
+    const padX = 56;
+    const topSafe = isPortrait ? 132 : 108;
+    const botSafe = isPortrait ? H - 224 : H - 104;
+
+    const isOffscreen = sx < padX || sx > W - padX || sy < topSafe || sy > botSafe;
+    if (!isOffscreen) return;
+
+    const isAhead = rv.x >= state.x;
+    const deltaMeters = Math.round((rv.x - state.x) / PIXELS_PER_METER);
+    const absM = Math.abs(deltaMeters);
+    const distLabel = absM >= 1000 ? `${(absM / 1000).toFixed(2)} KM` : `${absM} M`;
+    const posLabel = isAhead ? `DEPAN • ${distLabel}` : `BELAKANG • ${distLabel}`;
+
+    const style = getRankStyle(rv.rank);
+    const accentColor = style.color || "#7dd3fc";
+
+    const clampedY = Math.max(topSafe + 18, Math.min(botSafe - 18, sy));
+    const edgeX = isAhead ? W - 26 : 26;
+
+    ctx.save();
+    // Draw directional triangle on right (ahead) or left (behind) screen edge
+    ctx.fillStyle = accentColor;
+    ctx.strokeStyle = "rgba(15, 23, 42, 0.85)";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    if (isAhead) {
+      // Right-pointing triangle (▶)
+      ctx.moveTo(edgeX + 12, clampedY);
+      ctx.lineTo(edgeX - 8, clampedY - 11);
+      ctx.lineTo(edgeX - 8, clampedY + 11);
+    } else {
+      // Left-pointing triangle (◀)
+      ctx.moveTo(edgeX - 12, clampedY);
+      ctx.lineTo(edgeX + 8, clampedY - 11);
+      ctx.lineTo(edgeX + 8, clampedY + 11);
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Compact distance pill next to the edge triangle
+    const tagText = style.tag ? `${style.tag} ${rv.name}` : rv.name;
+    ctx.font = "bold 10px monospace";
+    const line1W = ctx.measureText(tagText).width;
+    ctx.font = "bold 10px monospace";
+    const line2W = ctx.measureText(posLabel).width;
+    const boxW = Math.max(line1W, line2W) + 14;
+    const boxH = 28;
+    const boxX = isAhead ? edgeX - 16 - boxW : edgeX + 16;
+    const boxY = clampedY - boxH * 0.5;
+
+    pathRoundRect(boxX, boxY, boxW, boxH, 7);
+    ctx.fillStyle = "rgba(15, 23, 42, 0.82)";
+    ctx.fill();
+    ctx.strokeStyle = accentColor;
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+
+    setTextShadow(true);
+    ctx.textAlign = isAhead ? "right" : "left";
+    ctx.textBaseline = "middle";
+    const textX = isAhead ? boxX + boxW - 7 : boxX + 7;
+    ctx.fillStyle = accentColor;
+    ctx.font = "bold 10px monospace";
+    ctx.fillText(tagText, textX, boxY + 9);
+    ctx.fillStyle = "#ffffff";
+    ctx.fillText(posLabel, textX, boxY + 20);
+    setTextShadow(false);
+
+    ctx.restore();
+  }
+
   // Bright Translucent Glass Cockpit HUD
   function drawCockpitHud(env) {
     const hud = getHudLayout();
@@ -4181,10 +4299,19 @@
             val: `${Math.max(0, Math.round(state.elapsedTime - state.bonusSeconds))} DETIK`,
             color: "#ffffff"
           }
+        : scene === "race1v1" && race1v1.rival
+        ? (() => {
+            const dm = Math.round((race1v1.rival.x - state.x) / PIXELS_PER_METER);
+            return {
+              label: "SELISIH 1V1",
+              val: dm >= 0 ? `-${dm}M (RIVAL)` : `+${Math.abs(dm)}M (KAMU)`,
+              color: dm > 0 ? "#fca5a5" : "#bbf7d0"
+            };
+          })()
         : {
             label: "TUJUAN",
             val: `${targetAp.code} • ${targetAp.index * 12} KM`,
-            color: "#e0f2fe"
+            color: "#ffffff"
           }
     ];
 
@@ -5167,6 +5294,7 @@
     // Foreground Rain & Mist Overlay (Velocity-Synced)
     drawRainAndWeatherMist(env);
 
+    drawRivalOffscreenIndicator();
     drawCockpitHud(env);
   }
 
@@ -5183,17 +5311,23 @@
     }
     updateWeatherEffects(dt);
 
-    // Smoothly interpolate rival aircraft position & pitch
+    // Dead-reckoning extrapolation + smooth interpolation for rival aircraft
     if (race1v1.active && race1v1.rival) {
-      const blend = Math.min(1, dt * 10);
-      race1v1.rival.x += (race1v1.rival.targetX - race1v1.rival.x) * blend;
-      race1v1.rival.y += (race1v1.rival.targetY - race1v1.rival.y) * blend;
-      race1v1.rival.pitch += (race1v1.rival.targetPitch - race1v1.rival.pitch) * blend;
+      const rv = race1v1.rival;
+      rv.targetX += rv.vx * dt;
+      rv.targetY += rv.vy * dt;
+      if (rv.targetY > -24 && !rv.crashed) {
+        rv.targetY = -24;
+      }
+      const blend = Math.min(1, dt * 14);
+      rv.x += (rv.targetX - rv.x) * blend;
+      rv.y += (rv.targetY - rv.y) * blend;
+      rv.pitch += (rv.targetPitch - rv.pitch) * blend;
     }
 
     // Periodic Firebase sync when 1v1 room is active (lobby or racing)
     if (race1v1.active) {
-      const intervalMs = scene === "race1v1" ? 140 : 650;
+      const intervalMs = scene === "race1v1" ? 90 : 600;
       if (now - race1v1.lastSyncAt >= intervalMs) {
         race1v1.lastSyncAt = now;
         sync1v1RoomStep();
