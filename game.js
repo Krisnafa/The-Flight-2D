@@ -179,7 +179,7 @@
 
       if (rw.isRaining !== realWeatherWasRaining) {
         realWeatherWasRaining = rw.isRaining;
-        if (scene === "timeflight" || scene === "freeflight" || scene === "race1v1") {
+        if (scene === "timeflight" || scene === "freeflight" || scene === "coop") {
           showStatus(
             rw.isRaining
               ? "REAL WEATHER: HUJAN TURUN SELAMA 30 DETIK — WASPADA LANDASAN BASAH!"
@@ -205,7 +205,7 @@
     if (w.rainCount <= 0) return;
 
     // Aircraft apparent velocity in screen-logical coordinates
-    const activeFlight = (scene === "timeflight" || scene === "freeflight" || scene === "race1v1") && !state.crashed;
+    const activeFlight = (scene === "timeflight" || scene === "freeflight" || scene === "coop") && !state.crashed;
     const airVx = activeFlight ? state.vx * state.camZoom : 0;
     const airVy = activeFlight ? state.vy * state.camZoom : 0;
 
@@ -978,22 +978,33 @@
   }
 
   // =========================================================================
-  // ONLINE 1V1 RACE ROOM STATE & SYNC (Firebase Realtime Database)
+  // ONLINE CO-OP FLIGHT ROOM STATE & SYNC (Firebase Realtime Database)
+  // Lobby sync: 500ms | Active flight sync: 60ms (~60-65ms target tick)
   // =========================================================================
-  const race1v1 = {
+  const COOP_LOBBY_SYNC_MS = 500;
+  const COOP_FLIGHT_SYNC_MS = 60;
+
+  const coopFlight = {
     modalOpen: false,
     active: false,
     roomCode: "",
     isHost: false,
-    status: "idle", // "idle" | "creating" | "joining" | "lobby" | "racing" | "finished"
+    status: "idle", // "idle" | "creating" | "joining" | "lobby" | "flying"
     error: "",
     infoText: "",
     countdownStart: 0,
     lastSyncAt: 0,
     syncBusy: false,
-    rival: null, // { id, name, rank, x, y, targetX, targetY, pitch, targetPitch, rpm, gearDeploy, crashed, finished, finishTime, updatedAt }
-    winnerText: ""
+    legIndex: 1, // 1 = WDB -> SOC, 2 = SOC -> PWL, 3 = PWL -> YIA, dst.
+    lastLegAnnounced: 0,
+    mateLastAirportCode: "",
+    mateWasCrashed: false,
+    mate: null
   };
+
+  function getCoopTargetAirport() {
+    return getAirportByIndex(Math.max(1, coopFlight.legIndex || 1));
+  }
 
   function generateRoomCode() {
     const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -1011,25 +1022,60 @@
       .slice(0, 8);
   }
 
-  function leave1v1Room(clearModal = true) {
-    race1v1.active = false;
-    race1v1.roomCode = "";
-    race1v1.isHost = false;
-    race1v1.status = "idle";
-    race1v1.error = "";
-    race1v1.infoText = "";
-    race1v1.rival = null;
-    race1v1.winnerText = "";
+  function leaveCoopRoom(clearModal = true) {
+    coopFlight.active = false;
+    coopFlight.roomCode = "";
+    coopFlight.isHost = false;
+    coopFlight.status = "idle";
+    coopFlight.error = "";
+    coopFlight.infoText = "";
+    coopFlight.legIndex = 1;
+    coopFlight.lastLegAnnounced = 0;
+    coopFlight.mateLastAirportCode = "";
+    coopFlight.mateWasCrashed = false;
+    coopFlight.mate = null;
     if (clearModal) {
-      race1v1.modalOpen = false;
+      coopFlight.modalOpen = false;
     }
   }
 
-  async function create1v1Room() {
-    if (race1v1.status === "creating" || race1v1.status === "joining") return;
-    race1v1.status = "creating";
-    race1v1.error = "";
-    race1v1.infoText = "Membuat room 1v1...";
+  function respawnCoopAtNearestRunway() {
+    const currentRunway = getRunwayAt(state.x);
+    const baseAp = currentRunway || getAirportByIndex(Math.max(0, (coopFlight.legIndex || 1) - 1));
+    const spawnX = Math.max(0, baseAp.thresholdX + 120);
+
+    state.crashed = false;
+    state.crashReason = "";
+    state.crashTimer = 0;
+    state.onGround = true;
+    state.gearDown = true;
+    state.gearDeploy = 1.0;
+    state.gearCompression = 0;
+    state.x = spawnX;
+    state.y = -24;
+    state.vx = 0;
+    state.vy = 0;
+    state.pitch = -0.02;
+    state.pitchRate = 0;
+    state.throttle = 0;
+    state.rpm = 0;
+    state.engine = false;
+    state.reversing = false;
+    state.smoke = [];
+    state.flames = [];
+    state.debris = [];
+
+    showStatus(`CO-OP RESPAWN DI ${baseAp.code} — NYALAKAN [ENGINE] & TERBANG BARENG LAGI!`, 3.5);
+    if (coopFlight.active) {
+      syncCoopRoomStep();
+    }
+  }
+
+  async function createCoopRoom() {
+    if (coopFlight.status === "creating" || coopFlight.status === "joining") return;
+    coopFlight.status = "creating";
+    coopFlight.error = "";
+    coopFlight.infoText = "Membuat room Co-op Flight...";
     await fetchLeaderboard(false);
 
     const code = generateRoomCode();
@@ -1040,6 +1086,7 @@
       weatherIndex,
       timeModeIndex,
       startedAt: 0,
+      legIndex: 1,
       players: {
         [pilotDeviceId]: {
           name: pilotCallsign,
@@ -1053,8 +1100,8 @@
           rpm: 0,
           gearDeploy: 1,
           crashed: false,
-          finished: false,
-          finishTime: 0,
+          landedAirportCode: "",
+          legIndex: 1,
           updatedAt: now
         }
       }
@@ -1069,35 +1116,37 @@
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
-      race1v1.active = true;
-      race1v1.roomCode = code;
-      race1v1.isHost = true;
-      race1v1.status = "lobby";
-      race1v1.rival = null;
-      race1v1.infoText = "Bagikan kode ke teman & tunggu lawan masuk...";
+      coopFlight.active = true;
+      coopFlight.roomCode = code;
+      coopFlight.isHost = true;
+      coopFlight.status = "lobby";
+      coopFlight.legIndex = 1;
+      coopFlight.lastLegAnnounced = 0;
+      coopFlight.mate = null;
+      coopFlight.infoText = "Bagikan kode ke teman & tunggu rekan masuk...";
     } catch (err) {
-      race1v1.status = "idle";
-      race1v1.error = `Gagal buat room (${err && err.message ? err.message : "Error"})`;
+      coopFlight.status = "idle";
+      coopFlight.error = `Gagal buat room (${err && err.message ? err.message : "Error"})`;
     }
   }
 
-  async function join1v1RoomPrompt() {
-    if (race1v1.status === "creating" || race1v1.status === "joining") return;
+  async function joinCoopRoomPrompt() {
+    if (coopFlight.status === "creating" || coopFlight.status === "joining") return;
     let rawCode = null;
     try {
-      rawCode = window.prompt("Masukkan Kode Room 1v1 Teman (contoh: SOC84K):", "");
+      rawCode = window.prompt("Masukkan Kode Room Co-op Teman (contoh: SOC84K):", "");
     } catch (_) {}
     if (rawCode === null) return;
 
     const code = sanitizeRoomCode(rawCode);
     if (code.length < 4) {
-      race1v1.error = "Kode room minimal 4 karakter!";
+      coopFlight.error = "Kode room minimal 4 karakter!";
       return;
     }
 
-    race1v1.status = "joining";
-    race1v1.error = "";
-    race1v1.infoText = `Mencari room ${code}...`;
+    coopFlight.status = "joining";
+    coopFlight.error = "";
+    coopFlight.infoText = `Mencari room ${code}...`;
     await fetchLeaderboard(false);
 
     try {
@@ -1107,16 +1156,16 @@
       const roomData = await res.json();
 
       if (!roomData || typeof roomData !== "object" || !roomData.players) {
-        race1v1.status = "idle";
-        race1v1.error = `Room ${code} tidak ditemukan!`;
+        coopFlight.status = "idle";
+        coopFlight.error = `Room ${code} tidak ditemukan!`;
         return;
       }
 
       const playerIds = Object.keys(roomData.players);
       const otherIds = playerIds.filter((pid) => pid !== pilotDeviceId);
       if (otherIds.length >= 2) {
-        race1v1.status = "idle";
-        race1v1.error = `Room ${code} sudah penuh (2/2 pemain)!`;
+        coopFlight.status = "idle";
+        coopFlight.error = `Room ${code} sudah penuh (2/2 pemain)!`;
         return;
       }
 
@@ -1127,6 +1176,7 @@
         timeModeIndex = ((roomData.timeModeIndex % TIME_MODES.length) + TIME_MODES.length) % TIME_MODES.length;
       }
 
+      const roomLeg = Math.max(1, Number(roomData.legIndex) || 1);
       const myRank = getPilotRankById(pilotDeviceId, pilotCallsign);
       const now = Date.now();
       const playerUrl = `${FIREBASE_DB_URL}/rooms/${encodeURIComponent(code)}/players/${encodeURIComponent(pilotDeviceId)}.json`;
@@ -1145,41 +1195,44 @@
           rpm: 0,
           gearDeploy: 1,
           crashed: false,
-          finished: false,
-          finishTime: 0,
+          landedAirportCode: "",
+          legIndex: roomLeg,
           updatedAt: now
         })
       });
       if (!putRes.ok) throw new Error(`HTTP ${putRes.status}`);
 
-      race1v1.active = true;
-      race1v1.roomCode = code;
-      race1v1.isHost = false;
-      race1v1.status = "lobby";
-      race1v1.infoText = "Berhasil masuk room! Menunggu host mulai...";
+      coopFlight.active = true;
+      coopFlight.roomCode = code;
+      coopFlight.isHost = false;
+      coopFlight.status = "lobby";
+      coopFlight.legIndex = roomLeg;
+      coopFlight.lastLegAnnounced = roomLeg - 1;
+      coopFlight.infoText = "Berhasil masuk room Co-op! Menunggu host mulai...";
     } catch (err) {
-      race1v1.status = "idle";
-      race1v1.error = `Gagal gabung room (${err && err.message ? err.message : "Error"})`;
+      coopFlight.status = "idle";
+      coopFlight.error = `Gagal gabung room (${err && err.message ? err.message : "Error"})`;
     }
   }
 
-  async function hostStart1v1Race() {
-    if (!race1v1.active || !race1v1.isHost || !race1v1.roomCode) return;
+  async function hostStartCoopFlight() {
+    if (!coopFlight.active || !coopFlight.isHost || !coopFlight.roomCode) return;
     try {
-      const url = `${FIREBASE_DB_URL}/rooms/${encodeURIComponent(race1v1.roomCode)}.json`;
+      const url = `${FIREBASE_DB_URL}/rooms/${encodeURIComponent(coopFlight.roomCode)}.json`;
       await fetch(url, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           startedAt: Date.now(),
           weatherIndex,
-          timeModeIndex
+          timeModeIndex,
+          legIndex: 1
         })
       });
     } catch (_) {}
   }
 
-  function fetchWithTimeout(url, opts = {}, timeoutMs = 1400) {
+  function fetchWithTimeout(url, opts = {}, timeoutMs = 850) {
     if (typeof AbortController === "undefined") {
       return fetch(url, opts);
     }
@@ -1188,14 +1241,16 @@
     return fetch(url, { ...opts, signal: ctrl.signal }).finally(() => clearTimeout(tid));
   }
 
-  async function sync1v1RoomStep() {
-    if (!race1v1.active || !race1v1.roomCode || race1v1.syncBusy) return;
-    race1v1.syncBusy = true;
+  async function syncCoopRoomStep() {
+    if (!coopFlight.active || !coopFlight.roomCode || coopFlight.syncBusy) return;
+    coopFlight.syncBusy = true;
 
     try {
-      const codeEnc = encodeURIComponent(race1v1.roomCode);
+      const codeEnc = encodeURIComponent(coopFlight.roomCode);
       const now = Date.now();
       const myRank = getPilotRankById(pilotDeviceId, pilotCallsign);
+      const currentRunway = state.onGround && !state.crashed ? getRunwayAt(state.x) : null;
+      const landedCode = currentRunway && currentRunway.index >= 1 ? currentRunway.code : "";
 
       const myPayload = {
         name: pilotCallsign,
@@ -1209,15 +1264,15 @@
         rpm: Math.round(state.rpm * 100) / 100,
         gearDeploy: Math.round(state.gearDeploy * 100) / 100,
         crashed: Boolean(state.crashed),
-        finished: Boolean(state.landedSuccess),
-        finishTime: state.finalTime || 0,
+        landedAirportCode: landedCode,
+        legIndex: coopFlight.legIndex,
         updatedAt: now
       };
 
       const myUrl = `${FIREBASE_DB_URL}/rooms/${codeEnc}/players/${encodeURIComponent(pilotDeviceId)}.json`;
       const roomUrl = `${FIREBASE_DB_URL}/rooms/${codeEnc}.json`;
 
-      // Push own telemetry and read room snapshot in parallel
+      // Push own telemetry and read room snapshot in parallel (60ms tick in flight)
       const [, res] = await Promise.all([
         fetchWithTimeout(myUrl, {
           method: "PUT",
@@ -1232,89 +1287,106 @@
       if (!roomData || typeof roomData !== "object") return;
 
       const players = roomData.players || {};
-      const rivalId = Object.keys(players).find((pid) => pid !== pilotDeviceId);
-      if (rivalId && players[rivalId]) {
-        const rp = players[rivalId];
-        const rName = sanitizeCallsign(rp.name || "RIVAL");
-        const rRank = typeof rp.rank === "number" ? rp.rank : getPilotRankById(rivalId, rName);
-        const rx = Number(rp.x) || 0;
-        const ry = Number(rp.y) || -24;
-        const rvx = rp.crashed || rp.finished ? 0 : Number(rp.vx) || 0;
-        const rvy = rp.crashed || rp.finished ? 0 : Number(rp.vy) || 0;
-        const rPitch = Number(rp.pitch) || -0.02;
+      const mateId = Object.keys(players).find((pid) => pid !== pilotDeviceId);
+      if (mateId && players[mateId]) {
+        const mp = players[mateId];
+        const mName = sanitizeCallsign(mp.name || "CO-PILOT");
+        const mRank = typeof mp.rank === "number" ? mp.rank : getPilotRankById(mateId, mName);
+        const mx = Number(mp.x) || 0;
+        const my = Number(mp.y) || -24;
+        const mvx = mp.crashed ? 0 : Number(mp.vx) || 0;
+        const mvy = mp.crashed ? 0 : Number(mp.vy) || 0;
+        const mPitch = Number(mp.pitch) || -0.02;
+        const mLeg = Math.max(1, Number(mp.legIndex) || 1);
+        const mLandedCode = String(mp.landedAirportCode || "");
+        const mCrashed = Boolean(mp.crashed);
 
-        if (!race1v1.rival || race1v1.rival.id !== rivalId) {
-          race1v1.rival = {
-            id: rivalId,
-            name: rName,
-            rank: rRank,
-            x: rx,
-            y: ry,
-            vx: rvx,
-            vy: rvy,
-            targetX: rx,
-            targetY: ry,
-            pitch: rPitch,
-            targetPitch: rPitch,
-            rpm: Number(rp.rpm) || 0,
-            gearDeploy: rp.gearDeploy !== undefined ? Number(rp.gearDeploy) : 1,
-            crashed: Boolean(rp.crashed),
-            finished: Boolean(rp.finished),
-            finishTime: Number(rp.finishTime) || 0,
-            updatedAt: Number(rp.updatedAt) || now
+        if (mLeg > coopFlight.legIndex) {
+          coopFlight.legIndex = mLeg;
+        }
+
+        if (!coopFlight.mate || coopFlight.mate.id !== mateId) {
+          coopFlight.mate = {
+            id: mateId,
+            name: mName,
+            rank: mRank,
+            x: mx,
+            y: my,
+            vx: mvx,
+            vy: mvy,
+            targetX: mx,
+            targetY: my,
+            pitch: mPitch,
+            targetPitch: mPitch,
+            rpm: Number(mp.rpm) || 0,
+            gearDeploy: mp.gearDeploy !== undefined ? Number(mp.gearDeploy) : 1,
+            crashed: mCrashed,
+            landedAirportCode: mLandedCode,
+            legIndex: mLeg,
+            updatedAt: Number(mp.updatedAt) || now
           };
         } else {
-          const prevUpdated = race1v1.rival.updatedAt || now;
-          const packetAgeSec = Math.max(0, Math.min(0.45, (now - (Number(rp.updatedAt) || now)) / 1000));
-          race1v1.rival.name = rName;
-          race1v1.rival.rank = rRank;
-          race1v1.rival.vx = rvx;
-          race1v1.rival.vy = rvy;
-          // Compensate network transit age with velocity dead-reckoning
-          race1v1.rival.targetX = rx + rvx * packetAgeSec;
-          race1v1.rival.targetY = ry + rvy * packetAgeSec;
-          race1v1.rival.targetPitch = rPitch;
-          race1v1.rival.rpm = Number(rp.rpm) || 0;
-          race1v1.rival.gearDeploy = rp.gearDeploy !== undefined ? Number(rp.gearDeploy) : 1;
-          race1v1.rival.crashed = Boolean(rp.crashed);
-          race1v1.rival.finished = Boolean(rp.finished);
-          race1v1.rival.finishTime = Number(rp.finishTime) || 0;
-          race1v1.rival.updatedAt = Math.max(prevUpdated, Number(rp.updatedAt) || now);
+          const prevUpdated = coopFlight.mate.updatedAt || now;
+          const packetAgeSec = Math.max(0, Math.min(0.28, (now - (Number(mp.updatedAt) || now)) / 1000));
+          coopFlight.mate.name = mName;
+          coopFlight.mate.rank = mRank;
+          coopFlight.mate.vx = mvx;
+          coopFlight.mate.vy = mvy;
+          // Fast dead-reckoning extrapolation for zero-lag formation flight
+          coopFlight.mate.targetX = mx + mvx * packetAgeSec;
+          coopFlight.mate.targetY = my + mvy * packetAgeSec;
+          coopFlight.mate.targetPitch = mPitch;
+          coopFlight.mate.rpm = Number(mp.rpm) || 0;
+          coopFlight.mate.gearDeploy = mp.gearDeploy !== undefined ? Number(mp.gearDeploy) : 1;
+          coopFlight.mate.crashed = mCrashed;
+          coopFlight.mate.landedAirportCode = mLandedCode;
+          coopFlight.mate.legIndex = mLeg;
+          coopFlight.mate.updatedAt = Math.max(prevUpdated, Number(mp.updatedAt) || now);
+        }
+
+        // Notify Co-op teammate milestones without ending session
+        if (coopFlight.status === "flying") {
+          if (mLandedCode && mLandedCode !== coopFlight.mateLastAirportCode) {
+            coopFlight.mateLastAirportCode = mLandedCode;
+            const nextAp = getCoopTargetAirport();
+            showStatus(`CO-OP: ${mName} TIBA DI ${mLandedCode}! LANJUT KE ${nextAp.code}`, 3.5);
+          } else if (!mLandedCode) {
+            coopFlight.mateLastAirportCode = "";
+          }
+
+          if (mCrashed && !coopFlight.mateWasCrashed) {
+            coopFlight.mateWasCrashed = true;
+            showStatus(`CO-OP: ${mName} CRASH — MENUNGGU RESPAWN DI LANDASAN`, 3.0);
+          } else if (!mCrashed && coopFlight.mateWasCrashed) {
+            coopFlight.mateWasCrashed = false;
+            showStatus(`CO-OP: ${mName} KEMBALI TERBANG!`, 2.5);
+          }
         }
       } else {
-        race1v1.rival = null;
+        coopFlight.mate = null;
       }
 
-      // Check if host triggered race start
+      // Check if host triggered Co-op Flight start
       const startedAt = Number(roomData.startedAt || 0);
-      if (startedAt > 0 && race1v1.status === "lobby") {
+      if (startedAt > 0 && coopFlight.status === "lobby") {
         if (typeof roomData.weatherIndex === "number" && roomData.weatherIndex !== weatherIndex) {
           setWeatherIndex(roomData.weatherIndex);
         }
         if (typeof roomData.timeModeIndex === "number") {
           timeModeIndex = ((roomData.timeModeIndex % TIME_MODES.length) + TIME_MODES.length) % TIME_MODES.length;
         }
-        race1v1.countdownStart = startedAt;
-        race1v1.status = "racing";
-        race1v1.modalOpen = false;
-        resetFlight("race1v1");
-        showStatus(`1V1 RACE ROOM ${race1v1.roomCode} — SIAP LEPAS LANDAS!`, 3.5);
-      }
-
-      // Evaluate 1v1 outcome if racing
-      if (race1v1.status === "racing" && race1v1.rival && !race1v1.winnerText) {
-        if (race1v1.rival.finished && !state.landedSuccess) {
-          race1v1.winnerText = `KALAH! ${race1v1.rival.name} FINISH DULUAN (${race1v1.rival.finishTime}s)`;
-          showStatus(race1v1.winnerText, 5.0);
-        } else if (race1v1.rival.crashed && !state.crashed && !state.landedSuccess) {
-          race1v1.winnerText = `${race1v1.rival.name} CRASH! TERUSKAN MENDARAT DI SOC!`;
-          showStatus(race1v1.winnerText, 4.0);
-        }
+        coopFlight.countdownStart = startedAt;
+        coopFlight.status = "flying";
+        coopFlight.modalOpen = false;
+        coopFlight.legIndex = 1;
+        coopFlight.lastLegAnnounced = 0;
+        resetFlight("coop");
+        showStatus(`CO-OP FLIGHT ROOM ${coopFlight.roomCode} — TERBANG BARENG KE SOC!`, 3.5);
       }
     } catch (_) {
       // Tolerate transient mobile network hiccups
     } finally {
-      race1v1.syncBusy = false;
+      coopFlight.syncBusy = false;
     }
   }
 
@@ -1382,8 +1454,11 @@
   }
 
   function getActiveTargetAirport() {
-    if (scene === "timeflight" || scene === "race1v1") {
+    if (scene === "timeflight") {
       return DESTINATION_AIRPORT;
+    }
+    if (scene === "coop") {
+      return getCoopTargetAirport();
     }
     const currentAp = getRunwayAt(state.x);
     if (currentAp && currentAp.index >= 1 && state.onGround) {
@@ -1796,7 +1871,7 @@
       const rPopX = W * 0.5 - rPopW * 0.5;
       const rPopY = H * 0.5 - rPopH * 0.5;
       const rHalfW = (rPopW - 52) * 0.5;
-      const racePanel = {
+      const coopPanel = {
         box: { x: rPopX, y: rPopY, w: rPopW, h: rPopH },
         closeBtn: { x: rPopX + rPopW - 44, y: rPopY + 14, w: 30, h: 30 },
         createBtn: { x: rPopX + 20, y: rPopY + rPopH - 102, w: rHalfW, h: 42 },
@@ -1815,12 +1890,12 @@
         lbBtn: { x: cardX + 22 + timeW + bgmW + topGap * 2, y: cardY + 144, w: lbW, h: 38 },
         bgmPanel,
         lbPanel,
-        racePanel,
+        coopPanel,
         weatherLabelY: cardY + 198,
         weatherBtns,
         btnTime: { x: cardX + 22, y: cardY + 262, w: innerW, h: btnH },
         btnFree: { x: cardX + 22, y: cardY + 344, w: innerW, h: btnH },
-        btn1v1: { x: cardX + 22, y: cardY + 426, w: innerW, h: 56 }
+        btnCoop: { x: cardX + 22, y: cardY + 426, w: innerW, h: 56 }
       };
     }
 
@@ -1829,7 +1904,7 @@
     const rPopX = W * 0.5 - rPopW * 0.5;
     const rPopY = H * 0.5 - rPopH * 0.5;
     const rHalfW = (rPopW - 52) * 0.5;
-    const racePanel = {
+    const coopPanel = {
       box: { x: rPopX, y: rPopY, w: rPopW, h: rPopH },
       closeBtn: { x: rPopX + rPopW - 44, y: rPopY + 14, w: 30, h: 30 },
       createBtn: { x: rPopX + 20, y: rPopY + rPopH - 102, w: rHalfW, h: 42 },
@@ -1866,12 +1941,12 @@
       lbBtn: { x: cardX + 24 + timeW + bgmW + topGap * 2, y: cardY + 138, w: lbW, h: 38 },
       bgmPanel,
       lbPanel,
-      racePanel,
+      coopPanel,
       weatherLabelY: cardY + 190,
       weatherBtns,
       btnTime: { x: cardX + 24, y: cardY + 254, w: btnW, h: btnH },
       btnFree: { x: cardX + 24 + btnW + gap, y: cardY + 254, w: btnW, h: btnH },
-      btn1v1: { x: cardX + 24, y: cardY + 348, w: innerW, h: 52 }
+      btnCoop: { x: cardX + 24, y: cardY + 348, w: innerW, h: 52 }
     };
   }
 
@@ -1946,7 +2021,7 @@
   }
 
   function syncTouchButtons() {
-    if (scene !== "timeflight" && scene !== "freeflight" && scene !== "race1v1") return;
+    if (scene !== "timeflight" && scene !== "freeflight" && scene !== "coop") return;
     const hud = getHudLayout();
     let tUp = false;
     let tDown = false;
@@ -2077,30 +2152,30 @@
           return;
         }
       }
-      if (race1v1.modalOpen) {
-        const rp = m.racePanel;
+      if (coopFlight.modalOpen) {
+        const rp = m.coopPanel;
         if (pointInRect(pt.x, pt.y, rp.closeBtn) || !pointInRect(pt.x, pt.y, rp.box)) {
-          race1v1.modalOpen = false;
+          coopFlight.modalOpen = false;
           return;
         }
         if (pointInRect(pt.x, pt.y, rp.createBtn)) {
-          create1v1Room();
+          createCoopRoom();
           return;
         }
         if (pointInRect(pt.x, pt.y, rp.joinBtn)) {
-          join1v1RoomPrompt();
+          joinCoopRoomPrompt();
           return;
         }
-        if (race1v1.active && race1v1.isHost && pointInRect(pt.x, pt.y, rp.startBtn)) {
-          hostStart1v1Race();
+        if (coopFlight.active && coopFlight.isHost && pointInRect(pt.x, pt.y, rp.startBtn)) {
+          hostStartCoopFlight();
           return;
         }
         return;
       }
 
-      if (pointInRect(pt.x, pt.y, m.btn1v1)) {
-        race1v1.modalOpen = true;
-        race1v1.error = "";
+      if (pointInRect(pt.x, pt.y, m.btnCoop)) {
+        coopFlight.modalOpen = true;
+        coopFlight.error = "";
         fetchLeaderboard(false);
         return;
       }
@@ -2119,28 +2194,28 @@
       const s = getScoreLayout();
       if (pointInRect(pt.x, pt.y, s.againBtn)) {
         uiPress.scoreAgain = true;
-        if (race1v1.active) {
-          leave1v1Room(false);
-          race1v1.modalOpen = true;
+        if (coopFlight.active) {
+          leaveCoopRoom(false);
+          coopFlight.modalOpen = true;
           scene = "menu";
         } else {
           resetFlight("timeflight");
         }
       } else if (pointInRect(pt.x, pt.y, s.menuBtn)) {
         uiPress.scoreMenu = true;
-        leave1v1Room(true);
+        leaveCoopRoom(true);
         scene = "menu";
       }
       return;
     }
 
-    if (scene === "timeflight" || scene === "freeflight" || scene === "race1v1") {
+    if (scene === "timeflight" || scene === "freeflight" || scene === "coop") {
       const hud = getHudLayout();
 
       if (pointInRect(pt.x, pt.y, hud.menuBtn)) {
         uiPress.menu = true;
         updateAudio(false, 0);
-        if (scene === "race1v1") leave1v1Room(true);
+        if (scene === "coop") leaveCoopRoom(true);
         scene = "menu";
         return;
       }
@@ -2172,7 +2247,11 @@
 
       if ((state.crashed || state.landedSuccess) && pointInRect(pt.x, pt.y, hud.retryBtn)) {
         uiPress.retry = true;
-        resetFlight(scene);
+        if (scene === "coop") {
+          respawnCoopAtNearestRunway();
+        } else {
+          resetFlight(scene);
+        }
         return;
       }
 
@@ -2312,9 +2391,13 @@
         }
       }
 
-      if (scene === "timeflight" || scene === "freeflight" || scene === "race1v1") {
+      if (scene === "timeflight" || scene === "freeflight" || scene === "coop") {
         if ((state.crashed || state.landedSuccess) && (e.code === "Enter" || e.code === "Space")) {
-          resetFlight(scene);
+          if (scene === "coop") {
+            respawnCoopAtNearestRunway();
+          } else {
+            resetFlight(scene);
+          }
           return;
         }
         if (e.code === "KeyE" && !state.crashed) {
@@ -2330,6 +2413,7 @@
           toggleFullscreen();
         } else if (e.code === "Escape") {
           updateAudio(false, 0);
+          if (scene === "coop") leaveCoopRoom(true);
           scene = "menu";
         }
       }
@@ -2527,7 +2611,7 @@
       return;
     }
 
-    if ((scene === "timeflight" || scene === "race1v1") && !state.landedSuccess) {
+    if ((scene === "timeflight" || scene === "coop") && !state.landedSuccess) {
       state.elapsedTime += dt;
     }
 
@@ -2687,7 +2771,7 @@
       state.trails.push({ x: tailX, y: tailY, alpha: 0.45 });
     }
 
-    if (scene === "timeflight" || scene === "race1v1") {
+    if (scene === "timeflight" || scene === "coop") {
       for (const ring of skyRings) {
         if (!ring.passed && Math.hypot(state.x - ring.x, state.y - ring.y) <= ring.r + 22) {
           ring.passed = true;
@@ -2744,8 +2828,25 @@
       showStatus(`${state.landingRating} — TAHAN [BRAKE] UNTUK REM / MUNDUR`, 4.0);
     }
 
+    // Co-op Flight: landing at any destination airport advances the shared route to the next airport
+    if (scene === "coop" && state.onGround && !state.crashed) {
+      const landedAp = getRunwayAt(state.x);
+      if (landedAp && landedAp.index >= 1 && state.airspeedKts < 14 && coopFlight.lastLegAnnounced < landedAp.index) {
+        coopFlight.lastLegAnnounced = landedAp.index;
+        const nextAp = getAirportByIndex(landedAp.index + 1);
+        coopFlight.legIndex = Math.max(coopFlight.legIndex, nextAp.index);
+        showStatus(
+          `CO-OP TIBA DI ${landedAp.code}! DORONG [THR +] UNTUK LANJUT KE ${nextAp.code}`,
+          4.5
+        );
+        if (coopFlight.active) {
+          syncCoopRoomStep();
+        }
+      }
+    }
+
     if (
-      (scene === "timeflight" || scene === "race1v1") &&
+      scene === "timeflight" &&
       state.onGround &&
       !state.landedSuccess &&
       state.x >= DESTINATION_AIRPORT.startX &&
@@ -2768,14 +2869,6 @@
         activeWx.id === "hujan" ? "HUJAN" : "CERAH",
         state.landingRating || "SMOOTH LANDING"
       );
-      if (scene === "race1v1" && race1v1.active) {
-        if (race1v1.rival && race1v1.rival.finished && race1v1.rival.finishTime > 0 && race1v1.rival.finishTime < state.finalTime) {
-          race1v1.winnerText = `RUNNER-UP • ${race1v1.rival.name} MENANG (${race1v1.rival.finishTime}s)`;
-        } else {
-          race1v1.winnerText = `🏆 MENANG 1V1! (${state.finalTime}s)`;
-        }
-        sync1v1RoomStep();
-      }
       scene = "score";
       return;
     }
@@ -4027,8 +4120,8 @@
 
     ctx.restore();
 
-    // Draw pilot name & leaderboard rank badge in 1v1 mode
-    if (scene === "race1v1") {
+    // Draw pilot name & leaderboard rank badge in Co-op mode
+    if (scene === "coop") {
       const myRank = getPilotRankById(pilotDeviceId, pilotCallsign);
       drawPilotNameplate(state.x, state.y - 36, pilotCallsign, myRank, "");
     }
@@ -4068,9 +4161,9 @@
     ctx.restore();
   }
 
-  function drawRivalAircraft(env) {
-    if (scene !== "race1v1" || !race1v1.active || !race1v1.rival) return;
-    const rv = race1v1.rival;
+  function drawCoopMateAircraft(env) {
+    if (scene !== "coop" || !coopFlight.active || !coopFlight.mate) return;
+    const mate = coopFlight.mate;
 
     // Temporarily swap aircraft state coordinates to reuse identical dogfight trainer livery
     const savedX = state.x;
@@ -4081,12 +4174,12 @@
     const savedGearDeploy = state.gearDeploy;
     const savedCrashed = state.crashed;
 
-    state.x = rv.x;
-    state.y = rv.y;
-    state.pitch = rv.pitch;
-    state.rpm = rv.rpm;
-    state.engine = rv.rpm > 0.04;
-    state.gearDeploy = rv.gearDeploy;
+    state.x = mate.x;
+    state.y = mate.y;
+    state.pitch = mate.pitch;
+    state.rpm = mate.rpm;
+    state.engine = mate.rpm > 0.04;
+    state.gearDeploy = mate.gearDeploy;
     state.crashed = false;
 
     const savedTrails = state.trails;
@@ -4107,25 +4200,25 @@
     state.crashed = savedCrashed;
 
     // Relative distance indicator in meters
-    const deltaMeters = Math.round((rv.x - state.x) / PIXELS_PER_METER);
-    const distTag = rv.crashed
+    const deltaMeters = Math.round((mate.x - state.x) / PIXELS_PER_METER);
+    const distTag = mate.crashed
       ? "CRASHED"
-      : rv.finished
-      ? `FINISH ${rv.finishTime}s`
+      : mate.landedAirportCode
+      ? `PARKED ${mate.landedAirportCode}`
       : deltaMeters >= 0
       ? `+${deltaMeters}M DEPAN`
       : `${deltaMeters}M BELAKANG`;
 
-    drawPilotNameplate(rv.x, rv.y - 36, rv.name, rv.rank, distTag);
+    drawPilotNameplate(mate.x, mate.y - 36, mate.name, mate.rank, distTag);
   }
 
-  function drawRivalOffscreenIndicator() {
-    if (scene !== "race1v1" || !race1v1.active || !race1v1.rival) return;
-    const rv = race1v1.rival;
+  function drawCoopMateOffscreenIndicator() {
+    if (scene !== "coop" || !coopFlight.active || !coopFlight.mate) return;
+    const mate = coopFlight.mate;
 
-    // Convert rival world coordinate to logical screen coordinate
-    const sx = W * 0.5 + (rv.x - state.camX) * state.camZoom;
-    const sy = H * 0.5 + (rv.y - state.camY) * state.camZoom;
+    // Convert teammate world coordinate to logical screen coordinate
+    const sx = W * 0.5 + (mate.x - state.camX) * state.camZoom;
+    const sy = H * 0.5 + (mate.y - state.camY) * state.camZoom;
 
     const padX = 56;
     const topSafe = isPortrait ? 132 : 108;
@@ -4134,13 +4227,13 @@
     const isOffscreen = sx < padX || sx > W - padX || sy < topSafe || sy > botSafe;
     if (!isOffscreen) return;
 
-    const isAhead = rv.x >= state.x;
-    const deltaMeters = Math.round((rv.x - state.x) / PIXELS_PER_METER);
+    const isAhead = mate.x >= state.x;
+    const deltaMeters = Math.round((mate.x - state.x) / PIXELS_PER_METER);
     const absM = Math.abs(deltaMeters);
     const distLabel = absM >= 1000 ? `${(absM / 1000).toFixed(2)} KM` : `${absM} M`;
     const posLabel = isAhead ? `DEPAN • ${distLabel}` : `BELAKANG • ${distLabel}`;
 
-    const style = getRankStyle(rv.rank);
+    const style = getRankStyle(mate.rank);
     const accentColor = style.color || "#7dd3fc";
 
     const clampedY = Math.max(topSafe + 18, Math.min(botSafe - 18, sy));
@@ -4168,7 +4261,7 @@
     ctx.stroke();
 
     // Compact distance pill next to the edge triangle
-    const tagText = style.tag ? `${style.tag} ${rv.name}` : rv.name;
+    const tagText = style.tag ? `${style.tag} ${mate.name}` : mate.name;
     ctx.font = "bold 10px monospace";
     const line1W = ctx.measureText(tagText).width;
     ctx.font = "bold 10px monospace";
@@ -4299,13 +4392,20 @@
             val: `${Math.max(0, Math.round(state.elapsedTime - state.bonusSeconds))} DETIK`,
             color: "#ffffff"
           }
-        : scene === "race1v1" && race1v1.rival
+        : scene === "coop"
         ? (() => {
-            const dm = Math.round((race1v1.rival.x - state.x) / PIXELS_PER_METER);
+            if (coopFlight.mate) {
+              const dm = Math.round((coopFlight.mate.x - state.x) / PIXELS_PER_METER);
+              return {
+                label: `CO-OP • LEG ${coopFlight.legIndex}`,
+                val: dm >= 0 ? `+${dm}M DEPAN` : `${dm}M BELAKANG`,
+                color: "#7dd3fc"
+              };
+            }
             return {
-              label: "SELISIH 1V1",
-              val: dm >= 0 ? `-${dm}M (RIVAL)` : `+${Math.abs(dm)}M (KAMU)`,
-              color: dm > 0 ? "#fca5a5" : "#bbf7d0"
+              label: `CO-OP • LEG ${coopFlight.legIndex}`,
+              val: `${targetAp.code} • ${targetAp.index * 12} KM`,
+              color: "#bbf7d0"
             };
           })()
         : {
@@ -4560,7 +4660,7 @@
       setTextShadow(false);
 
       drawGlassButton(hud.retryBtn, {
-        title: "TERBANG ULANG",
+        title: scene === "coop" ? "RESPAWN CO-OP" : "TERBANG ULANG",
         pressed: uiPress.retry,
         radius: 14,
         titleFont: "bold 16px sans-serif"
@@ -4890,14 +4990,14 @@
       subFont: "13px sans-serif"
     });
 
-    // Mode 3: Online 1v1 Race
-    drawGlassButton(m.btn1v1, {
-      title: "⚔️ ONLINE 1V1 RACE (BARENG TEMAN)",
-      sub: "Buat / Gabung Kode Room • Lihat Pesawat & Rank Lawan",
-      pressed: race1v1.modalOpen,
+    // Mode 3: Online Co-op Flight
+    drawGlassButton(m.btnCoop, {
+      title: "🛫 CO-OP FLIGHT (TERBANG BARENG TEMAN)",
+      sub: "Buat / Gabung Kode Room • Lanjut Lintas Bandara Tanpa Putus",
+      pressed: coopFlight.modalOpen,
       radius: 15,
-      tint: "rgba(249, 115, 22, 0.34)",
-      border: "rgba(253, 186, 116, 0.88)",
+      tint: "rgba(56, 189, 248, 0.34)",
+      border: "rgba(125, 211, 252, 0.88)",
       titleFont: isPortrait ? "bold 14px sans-serif" : "bold 16px sans-serif",
       subFont: "11px sans-serif"
     });
@@ -4925,13 +5025,13 @@
       drawLeaderboardModal(m.lbPanel);
     }
 
-    // Draw Online 1v1 Room Modal when opened
-    if (race1v1.modalOpen) {
-      draw1v1RoomModal(m.racePanel);
+    // Draw Online Co-op Room Modal when opened
+    if (coopFlight.modalOpen) {
+      drawCoopRoomModal(m.coopPanel);
     }
   }
 
-  function draw1v1RoomModal(rp) {
+  function drawCoopRoomModal(rp) {
     ctx.fillStyle = "rgba(6, 14, 30, 0.65)";
     ctx.fillRect(0, 0, W, H);
 
@@ -4939,16 +5039,16 @@
     pathRoundRect(box.x, box.y, box.w, box.h, 22);
     ctx.fillStyle = "rgba(15, 26, 48, 0.94)";
     ctx.fill();
-    ctx.strokeStyle = "rgba(253, 186, 116, 0.88)";
+    ctx.strokeStyle = "rgba(125, 211, 252, 0.88)";
     ctx.lineWidth = 2;
     ctx.stroke();
 
     setTextShadow(true);
-    ctx.fillStyle = "#fdba74";
+    ctx.fillStyle = "#7dd3fc";
     ctx.font = "bold 15px monospace";
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
-    ctx.fillText("⚔️ ONLINE 1V1 RACE (SOC 12KM)", box.x + 22, box.y + 29);
+    ctx.fillText("🛫 CO-OP FLIGHT (MULTI-AIRPORT)", box.x + 22, box.y + 29);
     setTextShadow(false);
 
     drawGlassButton(closeBtn, {
@@ -4975,11 +5075,11 @@
     ctx.fillStyle = "#cbd5e1";
     ctx.font = "bold 11px monospace";
     ctx.textAlign = "center";
-    ctx.fillText(race1v1.active ? "KODE ROOM AKTIF (BAGIKAN KE TEMAN):" : "BELUM ADA ROOM AKTIF", box.x + box.w * 0.5, box.y + 72);
+    ctx.fillText(coopFlight.active ? "KODE ROOM CO-OP (BAGIKAN KE TEMAN):" : "BELUM ADA ROOM CO-OP AKTIF", box.x + box.w * 0.5, box.y + 72);
 
-    ctx.fillStyle = race1v1.active ? "#fef08a" : "#94a3b8";
+    ctx.fillStyle = coopFlight.active ? "#fef08a" : "#94a3b8";
     ctx.font = "bold 22px monospace";
-    ctx.fillText(race1v1.active ? race1v1.roomCode : "------", box.x + box.w * 0.5, box.y + 95);
+    ctx.fillText(coopFlight.active ? coopFlight.roomCode : "------", box.x + box.w * 0.5, box.y + 95);
 
     // Player 1 (Self) Slot
     const slot1Y = box.y + 122;
@@ -4997,33 +5097,33 @@
     ctx.fillStyle = "#bbf7d0";
     ctx.fillText("SIAP", box.x + box.w - 32, slot1Y + 21);
 
-    // Player 2 (Rival) Slot
+    // Player 2 (Co-Pilot) Slot
     const slot2Y = box.y + 172;
     pathRoundRect(box.x + 20, slot2Y, box.w - 40, 42, 10);
-    ctx.fillStyle = race1v1.rival ? "rgba(74, 222, 128, 0.16)" : "rgba(255, 255, 255, 0.06)";
+    ctx.fillStyle = coopFlight.mate ? "rgba(74, 222, 128, 0.16)" : "rgba(255, 255, 255, 0.06)";
     ctx.fill();
 
     ctx.textAlign = "left";
     ctx.font = "bold 12px monospace";
-    if (race1v1.rival) {
-      const rStyle = getRankStyle(race1v1.rival.rank);
-      ctx.fillStyle = rStyle.color;
-      const rDisplay = rStyle.tag ? `[${rStyle.tag}] ${race1v1.rival.name}` : race1v1.rival.name;
-      ctx.fillText(`P2 (LAWAN): ${rDisplay}`, box.x + 32, slot2Y + 21);
+    if (coopFlight.mate) {
+      const mStyle = getRankStyle(coopFlight.mate.rank);
+      ctx.fillStyle = mStyle.color;
+      const mDisplay = mStyle.tag ? `[${mStyle.tag}] ${coopFlight.mate.name}` : coopFlight.mate.name;
+      ctx.fillText(`P2 (REKAN): ${mDisplay}`, box.x + 32, slot2Y + 21);
 
       ctx.textAlign = "right";
       ctx.fillStyle = "#bbf7d0";
       ctx.fillText("TERHUBUNG", box.x + box.w - 32, slot2Y + 21);
     } else {
       ctx.fillStyle = "#94a3b8";
-      ctx.fillText("P2 (LAWAN): Menunggu teman masuk...", box.x + 32, slot2Y + 21);
+      ctx.fillText("P2 (REKAN): Menunggu teman masuk...", box.x + 32, slot2Y + 21);
     }
 
     // Status / Error Info
     ctx.textAlign = "center";
     ctx.font = "bold 11px sans-serif";
-    ctx.fillStyle = race1v1.error ? "#fca5a5" : "#e0f2fe";
-    ctx.fillText(race1v1.error || race1v1.infoText || "Buat room baru atau gabung pakai kode teman", box.x + box.w * 0.5, box.y + 234);
+    ctx.fillStyle = coopFlight.error ? "#fca5a5" : "#e0f2fe";
+    ctx.fillText(coopFlight.error || coopFlight.infoText || "Buat room baru atau gabung pakai kode teman", box.x + box.w * 0.5, box.y + 234);
     setTextShadow(false);
 
     drawGlassButton(createBtn, {
@@ -5042,13 +5142,13 @@
       titleFont: "bold 12px monospace"
     });
 
-    const canStart = race1v1.active && race1v1.isHost;
+    const canStart = coopFlight.active && coopFlight.isHost;
     drawGlassButton(startBtn, {
       title: canStart
-        ? race1v1.rival
-          ? "🚀 MULAI BALAPAN 1V1 SEKARANG!"
-          : "🚀 MULAI SEKARANG (MENUNGGU LAWAN)"
-        : race1v1.active
+        ? coopFlight.mate
+          ? "🚀 MULAI CO-OP FLIGHT SEKARANG!"
+          : "🚀 MULAI SEKARANG (MENUNGGU REKAN)"
+        : coopFlight.active
         ? "⏳ MENUNGGU HOST MEMULAI..."
         : "BUAT / GABUNG ROOM DULU",
       pressed: false,
@@ -5204,7 +5304,7 @@
 
     ctx.fillStyle = "#ffffff";
     ctx.font = isPortrait ? "bold 28px sans-serif" : "bold 34px sans-serif";
-    ctx.fillText(race1v1.active && race1v1.winnerText ? race1v1.winnerText : "PENDARATAN SUKSES", W * 0.5, s.cardY + 94);
+    ctx.fillText("PENDARATAN SUKSES", W * 0.5, s.cardY + 94);
 
     ctx.fillStyle = "#fef08a";
     ctx.font = isPortrait ? "bold 62px monospace" : "bold 72px monospace";
@@ -5282,7 +5382,7 @@
 
     drawAirportsAndTerrain(env);
     drawSkyRings();
-    drawRivalAircraft(env);
+    drawCoopMateAircraft(env);
     drawAircraft(env);
 
     for (const c of clouds) {
@@ -5294,7 +5394,7 @@
     // Foreground Rain & Mist Overlay (Velocity-Synced)
     drawRainAndWeatherMist(env);
 
-    drawRivalOffscreenIndicator();
+    drawCoopMateOffscreenIndicator();
     drawCockpitHud(env);
   }
 
@@ -5306,31 +5406,31 @@
     state.strobeTimer += dt;
     updateBgmScheduler(dt);
 
-    if (scene === "timeflight" || scene === "freeflight" || scene === "race1v1") {
+    if (scene === "timeflight" || scene === "freeflight" || scene === "coop") {
       updateFlight(dt);
     }
     updateWeatherEffects(dt);
 
-    // Dead-reckoning extrapolation + smooth interpolation for rival aircraft
-    if (race1v1.active && race1v1.rival) {
-      const rv = race1v1.rival;
-      rv.targetX += rv.vx * dt;
-      rv.targetY += rv.vy * dt;
-      if (rv.targetY > -24 && !rv.crashed) {
-        rv.targetY = -24;
+    // Dead-reckoning extrapolation + responsive interpolation for Co-op teammate
+    if (coopFlight.active && coopFlight.mate) {
+      const mate = coopFlight.mate;
+      mate.targetX += mate.vx * dt;
+      mate.targetY += mate.vy * dt;
+      if (mate.targetY > -24 && !mate.crashed) {
+        mate.targetY = -24;
       }
-      const blend = Math.min(1, dt * 14);
-      rv.x += (rv.targetX - rv.x) * blend;
-      rv.y += (rv.targetY - rv.y) * blend;
-      rv.pitch += (rv.targetPitch - rv.pitch) * blend;
+      const blend = Math.min(1, dt * 18);
+      mate.x += (mate.targetX - mate.x) * blend;
+      mate.y += (mate.targetY - mate.y) * blend;
+      mate.pitch += (mate.targetPitch - mate.pitch) * blend;
     }
 
-    // Periodic Firebase sync when 1v1 room is active (lobby or racing)
-    if (race1v1.active) {
-      const intervalMs = scene === "race1v1" ? 90 : 600;
-      if (now - race1v1.lastSyncAt >= intervalMs) {
-        race1v1.lastSyncAt = now;
-        sync1v1RoomStep();
+    // Fast Firebase sync when Co-op room is active (500ms lobby, 60ms flight)
+    if (coopFlight.active) {
+      const intervalMs = scene === "coop" ? COOP_FLIGHT_SYNC_MS : COOP_LOBBY_SYNC_MS;
+      if (!coopFlight.syncBusy && now - coopFlight.lastSyncAt >= intervalMs) {
+        coopFlight.lastSyncAt = now;
+        syncCoopRoomStep();
       }
     }
 
