@@ -979,10 +979,12 @@
 
   // =========================================================================
   // ONLINE CO-OP FLIGHT ROOM STATE & SYNC (Firebase Realtime Database)
-  // Lobby sync: 500ms | Active flight sync: 60ms (~60-65ms target tick)
+  // Decoupled push/pull + SSE stream + velocity-matched spline interpolation
   // =========================================================================
-  const COOP_LOBBY_SYNC_MS = 500;
-  const COOP_FLIGHT_SYNC_MS = 60;
+  const COOP_LOBBY_SYNC_MS = 450;
+  const COOP_FLIGHT_PUSH_MS = 70;
+  const COOP_FLIGHT_PULL_MS = 75;
+  const COOP_MAX_EXTRAPOLATE_SEC = 0.22;
 
   const coopFlight = {
     modalOpen: false,
@@ -993,14 +995,97 @@
     error: "",
     infoText: "",
     countdownStart: 0,
-    lastSyncAt: 0,
-    syncBusy: false,
+    lastPushAt: 0,
+    lastPullAt: 0,
+    pushBusy: false,
+    pullBusy: false,
+    knownMateId: "",
+    streamSource: null,
+    streamMateId: "",
+    streamConnected: false,
     legIndex: 1, // 1 = WDB -> SOC, 2 = SOC -> PWL, 3 = PWL -> YIA, dst.
     lastLegAnnounced: 0,
     mateLastAirportCode: "",
     mateWasCrashed: false,
     mate: null
   };
+
+  function closeCoopStream() {
+    if (coopFlight.streamSource) {
+      try {
+        coopFlight.streamSource.close();
+      } catch (_) {}
+      coopFlight.streamSource = null;
+    }
+    coopFlight.streamMateId = "";
+    coopFlight.streamConnected = false;
+  }
+
+  function ensureCoopMateStream(mateId) {
+    if (!coopFlight.active || !coopFlight.roomCode || !mateId) {
+      closeCoopStream();
+      return;
+    }
+    if (typeof EventSource === "undefined") return;
+    if (coopFlight.streamSource && coopFlight.streamMateId === mateId) return;
+
+    closeCoopStream();
+    try {
+      const codeEnc = encodeURIComponent(coopFlight.roomCode);
+      const mateEnc = encodeURIComponent(mateId);
+      const streamUrl = `${FIREBASE_DB_URL}/rooms/${codeEnc}/players/${mateEnc}.json`;
+      const es = new EventSource(streamUrl);
+      coopFlight.streamSource = es;
+      coopFlight.streamMateId = mateId;
+
+      es.onopen = () => {
+        coopFlight.streamConnected = true;
+      };
+
+      const handleStreamEvent = (evt) => {
+        if (!evt || !evt.data) return;
+        try {
+          const parsed = JSON.parse(evt.data);
+          if (!parsed || parsed.data === undefined || parsed.data === null) return;
+          coopFlight.streamConnected = true;
+          const nowMs = performance.now();
+          if (parsed.path === "/" || !parsed.path) {
+            applyMateSnapshot(mateId, parsed.data, nowMs);
+          } else if (coopFlight.mate && coopFlight.mate.id === mateId) {
+            const key = String(parsed.path).replace(/^\/+/, "");
+            if (key && !key.includes("/")) {
+              const patched = {
+                name: coopFlight.mate.name,
+                rank: coopFlight.mate.rank,
+                x: coopFlight.mate.baseX,
+                y: coopFlight.mate.baseY,
+                vx: coopFlight.mate.vx,
+                vy: coopFlight.mate.vy,
+                pitch: coopFlight.mate.targetPitch,
+                rpm: coopFlight.mate.rpm,
+                gearDeploy: coopFlight.mate.gearDeploy,
+                crashed: coopFlight.mate.crashed,
+                landedAirportCode: coopFlight.mate.landedAirportCode,
+                legIndex: coopFlight.mate.legIndex,
+                seq: coopFlight.mate.lastSeq,
+                [key]: parsed.data
+              };
+              applyMateSnapshot(mateId, patched, nowMs);
+            }
+          }
+        } catch (_) {}
+      };
+
+      es.addEventListener("put", handleStreamEvent);
+      es.addEventListener("patch", handleStreamEvent);
+
+      es.onerror = () => {
+        coopFlight.streamConnected = false;
+      };
+    } catch (_) {
+      closeCoopStream();
+    }
+  }
 
   function getCoopTargetAirport() {
     return getAirportByIndex(Math.max(1, coopFlight.legIndex || 1));
@@ -1023,12 +1108,18 @@
   }
 
   function leaveCoopRoom(clearModal = true) {
+    closeCoopStream();
     coopFlight.active = false;
     coopFlight.roomCode = "";
     coopFlight.isHost = false;
     coopFlight.status = "idle";
     coopFlight.error = "";
     coopFlight.infoText = "";
+    coopFlight.lastPushAt = 0;
+    coopFlight.lastPullAt = 0;
+    coopFlight.pushBusy = false;
+    coopFlight.pullBusy = false;
+    coopFlight.knownMateId = "";
     coopFlight.legIndex = 1;
     coopFlight.lastLegAnnounced = 0;
     coopFlight.mateLastAirportCode = "";
@@ -1089,6 +1180,7 @@
       legIndex: 1,
       players: {
         [pilotDeviceId]: {
+          seq: 1,
           name: pilotCallsign,
           rank: myRank,
           ready: true,
@@ -1184,6 +1276,7 @@
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          seq: 1,
           name: pilotCallsign,
           rank: myRank,
           ready: true,
@@ -1232,7 +1325,7 @@
     } catch (_) {}
   }
 
-  function fetchWithTimeout(url, opts = {}, timeoutMs = 850) {
+  function fetchWithTimeout(url, opts = {}, timeoutMs = 650) {
     if (typeof AbortController === "undefined") {
       return fetch(url, opts);
     }
@@ -1241,11 +1334,102 @@
     return fetch(url, { ...opts, signal: ctrl.signal }).finally(() => clearTimeout(tid));
   }
 
-  async function syncCoopRoomStep() {
-    if (!coopFlight.active || !coopFlight.roomCode || coopFlight.syncBusy) return;
-    coopFlight.syncBusy = true;
+  function applyMateSnapshot(mateId, mp, recvNowMs) {
+    if (!mp || typeof mp !== "object") return;
+
+    const mName = sanitizeCallsign(mp.name || "CO-PILOT");
+    const mRank = typeof mp.rank === "number" ? mp.rank : getPilotRankById(mateId, mName);
+    const mx = Number(mp.x);
+    const my = Number(mp.y);
+    const safeX = Number.isFinite(mx) ? mx : 0;
+    const safeY = Number.isFinite(my) ? my : -24;
+    const mCrashed = Boolean(mp.crashed);
+    const mvx = mCrashed ? 0 : (Number.isFinite(Number(mp.vx)) ? Number(mp.vx) : 0);
+    const mvy = mCrashed ? 0 : (Number.isFinite(Number(mp.vy)) ? Number(mp.vy) : 0);
+    const mPitch = Number.isFinite(Number(mp.pitch)) ? Number(mp.pitch) : -0.02;
+    const mLeg = Math.max(1, Number(mp.legIndex) || 1);
+    const mLandedCode = String(mp.landedAirportCode || "");
+    const seq = Number(mp.seq) || 0;
+
+    if (mLeg > coopFlight.legIndex) {
+      coopFlight.legIndex = mLeg;
+    }
+
+    if (!coopFlight.mate || coopFlight.mate.id !== mateId) {
+      coopFlight.mate = {
+        id: mateId,
+        name: mName,
+        rank: mRank,
+        x: safeX,
+        y: safeY,
+        vx: mvx,
+        vy: mvy,
+        baseX: safeX,
+        baseY: safeY,
+        targetX: safeX,
+        targetY: safeY,
+        pitch: mPitch,
+        targetPitch: mPitch,
+        rpm: Number(mp.rpm) || 0,
+        gearDeploy: mp.gearDeploy !== undefined ? Number(mp.gearDeploy) : 1,
+        crashed: mCrashed,
+        landedAirportCode: mLandedCode,
+        legIndex: mLeg,
+        lastSeq: seq,
+        lastRecvAt: recvNowMs
+      };
+    } else {
+      // Abaikan paket lama / out-of-order jika sequence lebih kecil
+      if (seq > 0 && coopFlight.mate.lastSeq > 0 && seq < coopFlight.mate.lastSeq) {
+        return;
+      }
+
+      const mate = coopFlight.mate;
+      mate.name = mName;
+      mate.rank = mRank;
+      mate.vx = mvx;
+      mate.vy = mvy;
+      mate.baseX = safeX;
+      mate.baseY = safeY;
+      mate.targetPitch = mPitch;
+      mate.rpm = Number(mp.rpm) || 0;
+      mate.gearDeploy = mp.gearDeploy !== undefined ? Number(mp.gearDeploy) : 1;
+      mate.crashed = mCrashed;
+      mate.landedAirportCode = mLandedCode;
+      mate.legIndex = mLeg;
+      if (seq > 0) mate.lastSeq = seq;
+      mate.lastRecvAt = recvNowMs;
+      mate.targetX = safeX;
+      mate.targetY = safeY;
+    }
+
+    if (coopFlight.status === "flying") {
+      if (mLandedCode && mLandedCode !== coopFlight.mateLastAirportCode) {
+        coopFlight.mateLastAirportCode = mLandedCode;
+        const nextAp = getCoopTargetAirport();
+        showStatus(`CO-OP: ${mName} TIBA DI ${mLandedCode}! LANJUT KE ${nextAp.code}`, 3.5);
+      } else if (!mLandedCode) {
+        coopFlight.mateLastAirportCode = "";
+      }
+
+      if (mCrashed && !coopFlight.mateWasCrashed) {
+        coopFlight.mateWasCrashed = true;
+        showStatus(`CO-OP: ${mName} CRASH — MENUNGGU RESPAWN DI LANDASAN`, 3.0);
+      } else if (!mCrashed && coopFlight.mateWasCrashed) {
+        coopFlight.mateWasCrashed = false;
+        showStatus(`CO-OP: ${mName} KEMBALI TERBANG!`, 2.5);
+      }
+    }
+  }
+
+  let coopSeqCounter = 0;
+
+  async function pushCoopOwnState() {
+    if (!coopFlight.active || !coopFlight.roomCode || coopFlight.pushBusy) return;
+    coopFlight.pushBusy = true;
 
     try {
+      coopSeqCounter += 1;
       const codeEnc = encodeURIComponent(coopFlight.roomCode);
       const now = Date.now();
       const myRank = getPilotRankById(pilotDeviceId, pilotCallsign);
@@ -1253,13 +1437,14 @@
       const landedCode = currentRunway && currentRunway.index >= 1 ? currentRunway.code : "";
 
       const myPayload = {
+        seq: coopSeqCounter,
         name: pilotCallsign,
         rank: myRank,
         ready: true,
         x: Math.round(state.x * 10) / 10,
         y: Math.round(state.y * 10) / 10,
-        vx: Math.round(state.vx * 10) / 10,
-        vy: Math.round(state.vy * 10) / 10,
+        vx: state.crashed ? 0 : Math.round(state.vx * 10) / 10,
+        vy: state.crashed ? 0 : Math.round(state.vy * 10) / 10,
         pitch: Math.round(state.pitch * 1000) / 1000,
         rpm: Math.round(state.rpm * 100) / 100,
         gearDeploy: Math.round(state.gearDeploy * 100) / 100,
@@ -1270,18 +1455,45 @@
       };
 
       const myUrl = `${FIREBASE_DB_URL}/rooms/${codeEnc}/players/${encodeURIComponent(pilotDeviceId)}.json`;
+      await fetchWithTimeout(myUrl, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(myPayload)
+      });
+    } catch (_) {
+      // Tolerate transient mobile network hiccups
+    } finally {
+      coopFlight.pushBusy = false;
+    }
+  }
+
+  async function pullCoopState(fullRoom = false) {
+    if (!coopFlight.active || !coopFlight.roomCode || coopFlight.pullBusy) return;
+    coopFlight.pullBusy = true;
+
+    try {
+      const codeEnc = encodeURIComponent(coopFlight.roomCode);
+      const recvNowMs = performance.now();
+
+      // Saat terbang dan mateId sudah dikenal, ambil data mate saja agar ringan & cepat
+      if (!fullRoom && coopFlight.status === "flying" && coopFlight.knownMateId) {
+        ensureCoopMateStream(coopFlight.knownMateId);
+        const mateUrl = `${FIREBASE_DB_URL}/rooms/${codeEnc}/players/${encodeURIComponent(coopFlight.knownMateId)}.json`;
+        const res = await fetchWithTimeout(mateUrl, { cache: "no-store" });
+        if (!res || !res.ok) return;
+        const mp = await res.json();
+        if (mp && typeof mp === "object") {
+          applyMateSnapshot(coopFlight.knownMateId, mp, recvNowMs);
+        } else {
+          closeCoopStream();
+          coopFlight.knownMateId = "";
+          coopFlight.mate = null;
+        }
+        return;
+      }
+
       const roomUrl = `${FIREBASE_DB_URL}/rooms/${codeEnc}.json`;
-
-      // Push own telemetry and read room snapshot in parallel (60ms tick in flight)
-      const [, res] = await Promise.all([
-        fetchWithTimeout(myUrl, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(myPayload)
-        }),
-        fetchWithTimeout(roomUrl, { cache: "no-store" })
-      ]);
-
+      const res = await fetchWithTimeout(roomUrl, { cache: "no-store" });
       if (!res || !res.ok) return;
       const roomData = await res.json();
       if (!roomData || typeof roomData !== "object") return;
@@ -1289,80 +1501,12 @@
       const players = roomData.players || {};
       const mateId = Object.keys(players).find((pid) => pid !== pilotDeviceId);
       if (mateId && players[mateId]) {
-        const mp = players[mateId];
-        const mName = sanitizeCallsign(mp.name || "CO-PILOT");
-        const mRank = typeof mp.rank === "number" ? mp.rank : getPilotRankById(mateId, mName);
-        const mx = Number(mp.x) || 0;
-        const my = Number(mp.y) || -24;
-        const mvx = mp.crashed ? 0 : Number(mp.vx) || 0;
-        const mvy = mp.crashed ? 0 : Number(mp.vy) || 0;
-        const mPitch = Number(mp.pitch) || -0.02;
-        const mLeg = Math.max(1, Number(mp.legIndex) || 1);
-        const mLandedCode = String(mp.landedAirportCode || "");
-        const mCrashed = Boolean(mp.crashed);
-
-        if (mLeg > coopFlight.legIndex) {
-          coopFlight.legIndex = mLeg;
-        }
-
-        if (!coopFlight.mate || coopFlight.mate.id !== mateId) {
-          coopFlight.mate = {
-            id: mateId,
-            name: mName,
-            rank: mRank,
-            x: mx,
-            y: my,
-            vx: mvx,
-            vy: mvy,
-            targetX: mx,
-            targetY: my,
-            pitch: mPitch,
-            targetPitch: mPitch,
-            rpm: Number(mp.rpm) || 0,
-            gearDeploy: mp.gearDeploy !== undefined ? Number(mp.gearDeploy) : 1,
-            crashed: mCrashed,
-            landedAirportCode: mLandedCode,
-            legIndex: mLeg,
-            updatedAt: Number(mp.updatedAt) || now
-          };
-        } else {
-          const prevUpdated = coopFlight.mate.updatedAt || now;
-          const packetAgeSec = Math.max(0, Math.min(0.28, (now - (Number(mp.updatedAt) || now)) / 1000));
-          coopFlight.mate.name = mName;
-          coopFlight.mate.rank = mRank;
-          coopFlight.mate.vx = mvx;
-          coopFlight.mate.vy = mvy;
-          // Fast dead-reckoning extrapolation for zero-lag formation flight
-          coopFlight.mate.targetX = mx + mvx * packetAgeSec;
-          coopFlight.mate.targetY = my + mvy * packetAgeSec;
-          coopFlight.mate.targetPitch = mPitch;
-          coopFlight.mate.rpm = Number(mp.rpm) || 0;
-          coopFlight.mate.gearDeploy = mp.gearDeploy !== undefined ? Number(mp.gearDeploy) : 1;
-          coopFlight.mate.crashed = mCrashed;
-          coopFlight.mate.landedAirportCode = mLandedCode;
-          coopFlight.mate.legIndex = mLeg;
-          coopFlight.mate.updatedAt = Math.max(prevUpdated, Number(mp.updatedAt) || now);
-        }
-
-        // Notify Co-op teammate milestones without ending session
-        if (coopFlight.status === "flying") {
-          if (mLandedCode && mLandedCode !== coopFlight.mateLastAirportCode) {
-            coopFlight.mateLastAirportCode = mLandedCode;
-            const nextAp = getCoopTargetAirport();
-            showStatus(`CO-OP: ${mName} TIBA DI ${mLandedCode}! LANJUT KE ${nextAp.code}`, 3.5);
-          } else if (!mLandedCode) {
-            coopFlight.mateLastAirportCode = "";
-          }
-
-          if (mCrashed && !coopFlight.mateWasCrashed) {
-            coopFlight.mateWasCrashed = true;
-            showStatus(`CO-OP: ${mName} CRASH — MENUNGGU RESPAWN DI LANDASAN`, 3.0);
-          } else if (!mCrashed && coopFlight.mateWasCrashed) {
-            coopFlight.mateWasCrashed = false;
-            showStatus(`CO-OP: ${mName} KEMBALI TERBANG!`, 2.5);
-          }
-        }
+        coopFlight.knownMateId = mateId;
+        applyMateSnapshot(mateId, players[mateId], recvNowMs);
+        ensureCoopMateStream(mateId);
       } else {
+        closeCoopStream();
+        coopFlight.knownMateId = "";
         coopFlight.mate = null;
       }
 
@@ -1386,8 +1530,13 @@
     } catch (_) {
       // Tolerate transient mobile network hiccups
     } finally {
-      coopFlight.syncBusy = false;
+      coopFlight.pullBusy = false;
     }
+  }
+
+  function syncCoopRoomStep() {
+    pushCoopOwnState();
+    pullCoopState(coopFlight.status !== "flying");
   }
 
   // =========================================================================
@@ -5418,26 +5567,67 @@
     }
     updateWeatherEffects(dt);
 
-    // Dead-reckoning extrapolation + responsive interpolation for Co-op teammate
+    // Velocity-matched spline + capped dead-reckoning for silky-smooth Co-op teammate
     if (coopFlight.active && coopFlight.mate) {
       const mate = coopFlight.mate;
-      mate.targetX += mate.vx * dt;
-      mate.targetY += mate.vy * dt;
-      if (mate.targetY > -24 && !mate.crashed) {
-        mate.targetY = -24;
+      const ageSec = Math.max(0, (now - (mate.lastRecvAt || now)) / 1000);
+      const extrapSec = Math.min(ageSec, COOP_MAX_EXTRAPOLATE_SEC);
+      const taper = Math.max(0, 1 - Math.pow(extrapSec / COOP_MAX_EXTRAPOLATE_SEC, 2.2));
+      const velScale = 0.55 + 0.45 * taper;
+
+      let desiredX = mate.baseX + mate.vx * extrapSec * velScale;
+      let desiredY = mate.baseY + mate.vy * extrapSec * velScale;
+
+      if (desiredY > -24 && !mate.crashed) {
+        desiredY = -24;
       }
-      const blend = Math.min(1, dt * 18);
-      mate.x += (mate.targetX - mate.x) * blend;
-      mate.y += (mate.targetY - mate.y) * blend;
-      mate.pitch += (mate.targetPitch - mate.pitch) * blend;
+
+      mate.targetX = desiredX;
+      mate.targetY = desiredY;
+
+      // Advance smoothly at teammate velocity first, then apply gentle positional correction
+      mate.x += mate.vx * dt * taper;
+      mate.y += mate.vy * dt * taper;
+
+      const dx = mate.targetX - mate.x;
+      const dy = mate.targetY - mate.y;
+
+      if (Math.abs(dx) > 650) {
+        mate.x = mate.targetX;
+      } else {
+        mate.x += dx * Math.min(1, dt * 13);
+      }
+
+      if (Math.abs(dy) > 320) {
+        mate.y = mate.targetY;
+      } else {
+        mate.y += dy * Math.min(1, dt * 13);
+      }
+
+      if (mate.y > -24 && !mate.crashed) {
+        mate.y = -24;
+      }
+
+      mate.pitch += (mate.targetPitch - mate.pitch) * Math.min(1, dt * 14);
     }
 
-    // Fast Firebase sync when Co-op room is active (500ms lobby, 60ms flight)
+    // Decoupled push & pull intervals + SSE stream fallback for zero-stutter Co-op sync
     if (coopFlight.active) {
-      const intervalMs = scene === "coop" ? COOP_FLIGHT_SYNC_MS : COOP_LOBBY_SYNC_MS;
-      if (!coopFlight.syncBusy && now - coopFlight.lastSyncAt >= intervalMs) {
-        coopFlight.lastSyncAt = now;
-        syncCoopRoomStep();
+      if (scene === "coop") {
+        if (!coopFlight.pushBusy && now - coopFlight.lastPushAt >= COOP_FLIGHT_PUSH_MS) {
+          coopFlight.lastPushAt = now;
+          pushCoopOwnState();
+        }
+        const effectivePullMs = coopFlight.streamConnected ? 220 : COOP_FLIGHT_PULL_MS;
+        if (!coopFlight.pullBusy && now - coopFlight.lastPullAt >= effectivePullMs) {
+          coopFlight.lastPullAt = now;
+          pullCoopState(false);
+        }
+      } else {
+        if (!coopFlight.pullBusy && now - coopFlight.lastPullAt >= COOP_LOBBY_SYNC_MS) {
+          coopFlight.lastPullAt = now;
+          syncCoopRoomStep();
+        }
       }
     }
 
