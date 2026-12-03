@@ -1759,20 +1759,19 @@
     }
 
     const topY = 18;
-    const leftEnd = 178;
-    const rightStart = W - 294;
-    const maxSymHalf = Math.max(80, Math.min(W * 0.5 - leftEnd - 12, rightStart - W * 0.5 - 12));
-    const teleW = Math.min(460, maxSymHalf * 2);
-    const teleX = W * 0.5 - teleW * 0.5;
-
-    const horizonX = W - 46;
-    const horizonR = 26;
-    const timeW = 94;
-    const weatherW = 92;
+    const horizonR = 24;
+    const horizonX = W - 14 - horizonR;
+    const timeW = 88;
+    const weatherW = 86;
     const timeX = horizonX - horizonR - 8 - timeW;
     const weatherX = timeX - 6 - weatherW;
-    const safeRightStart = Math.max(teleX + teleW + 10, weatherX);
-    const adjTeleW = Math.max(220, safeRightStart - teleX - 8);
+
+    const leftSafeEnd = 180;
+    const rightSafeStart = weatherX - 12;
+    const availW = Math.max(180, rightSafeStart - leftSafeEnd);
+    const teleW = Math.min(390, availW);
+    const centerIdealX = W * 0.5 - teleW * 0.5;
+    const teleX = Math.max(leftSafeEnd, Math.min(centerIdealX, rightSafeStart - teleW));
 
     return {
       menuBtn: { x: 18, y: topY, w: 66, h: 42 },
@@ -1781,8 +1780,8 @@
       weatherBtn: { x: weatherX, y: topY + 2, w: weatherW, h: 40 },
       timeBtn: { x: timeX, y: topY + 2, w: timeW, h: 40 },
       horizon: { x: horizonX, y: topY + 22, r: horizonR },
-      telemetry: { x: teleX, y: topY, w: adjTeleW, h: 56 },
-      bannerY: topY + 66,
+      telemetry: { x: teleX, y: topY, w: teleW, h: 54 },
+      bannerY: topY + 64,
 
       thrUpBtn: { x: 24, y: H - 192, w: 84, h: 76 },
       thrDownBtn: { x: 24, y: H - 104, w: 84, h: 76 },
@@ -4415,18 +4414,26 @@
           }
     ];
 
+    const colW = tp.w / 4;
+    const maxValW = colW - 8;
     setTextShadow(true);
     cols.forEach((c, idx) => {
-      const cx = tp.x + (tp.w / 4) * (idx + 0.5);
+      const cx = tp.x + colW * (idx + 0.5);
       ctx.fillStyle = "rgba(255, 255, 255, 0.88)";
-      ctx.font = "bold 10px monospace";
+      ctx.font = "bold 9px monospace";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(c.label, cx, tp.y + 18);
+      ctx.fillText(c.label, cx, tp.y + 17);
+
+      let valFontSize = isPortrait ? 11 : 13;
+      ctx.font = `bold ${valFontSize}px monospace`;
+      while (valFontSize > 9 && ctx.measureText(c.val).width > maxValW) {
+        valFontSize -= 1;
+        ctx.font = `bold ${valFontSize}px monospace`;
+      }
 
       ctx.fillStyle = c.color;
-      ctx.font = isPortrait ? "bold 12px monospace" : "bold 14px monospace";
-      ctx.fillText(c.val, cx, tp.y + 41);
+      ctx.fillText(c.val, cx, tp.y + 39);
     });
     setTextShadow(false);
 
